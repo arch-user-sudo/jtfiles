@@ -1382,7 +1382,7 @@ enum {
     A_NONE = 0,
     A_OPEN, A_OPEN_NEW, A_PIN, A_UNPIN,
     A_CUT, A_COPY, A_COPY_PATH, A_SHORTCUT, A_DELETE, A_DELETE_PERMANENT,
-    A_RENAME, A_PROPERTIES,
+    A_RESTORE, A_RENAME, A_PROPERTIES,
     A_VIEW_LIST, A_VIEW_ICONS, A_VIEW_DETAILS, A_VIEW_TILES,
     A_SORT_NAME, A_SORT_DATE, A_SORT_TYPE, A_SORT_SIZE,
     A_SORT_ASC, A_SORT_DESC,
@@ -1528,15 +1528,17 @@ typedef struct {
 } Job;
 
 /* One live copy/move/trash/delete operation and its themed progress window. */
-enum { XOP_COPY = 0, XOP_MOVE = 1, XOP_TRASH = 2, XOP_DELETE = 3 };
+enum { XOP_COPY = 0, XOP_MOVE = 1, XOP_TRASH = 2, XOP_DELETE = 3,
+       XOP_RESTORE = 4 };
 
 static const char *xfer_title(int op)
 {
     switch (op) {
-    case XOP_MOVE:   return "Moving files";
-    case XOP_TRASH:  return "Moving to Trash";
-    case XOP_DELETE: return "Deleting files";
-    default:         return "Copying files";
+    case XOP_MOVE:    return "Moving files";
+    case XOP_TRASH:   return "Moving to Trash";
+    case XOP_DELETE:  return "Deleting files";
+    case XOP_RESTORE: return "Restoring files";
+    default:          return "Copying files";
     }
 }
 
@@ -4245,6 +4247,31 @@ static char *url_encode(const char *s)
     return out;
 }
 
+/* Inverse of url_encode(), used to read Path= from .trashinfo files. */
+static char *url_decode(const char *s)
+{
+    size_t len = strlen(s);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t k = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '%' && p[1] && p[2]) {
+            int hi = isxdigit(p[1]) ?
+                     (p[1] <= '9' ? p[1] - '0' : tolower(p[1]) - 'a' + 10) : -1;
+            int lo = isxdigit(p[2]) ?
+                     (p[2] <= '9' ? p[2] - '0' : tolower(p[2]) - 'a' + 10) : -1;
+            if (hi >= 0 && lo >= 0) {
+                out[k++] = (char)((hi << 4) | lo);
+                p += 2;
+                continue;
+            }
+        }
+        out[k++] = (char)*p;
+    }
+    out[k] = '\0';
+    return out;
+}
+
 /* Resolve the XDG Trash directories. Honors $XDG_DATA_HOME, falling back to
  * ~/.local/share. Both the sidebar Trash entry and delete use this so the
  * navigation target and the delete target can never diverge. */
@@ -4377,7 +4404,75 @@ static int trash_path_ex(const char *path, XferCtx *c,
     return 0;
 }
 
-/* --fs-child request: u32 op (XOP_TRASH/XOP_DELETE), u32 count, then
+static void path_dirname(const char *path, char *out, size_t n);
+
+/* Read the original absolute path back from the .trashinfo written by
+ * trash_path_ex().  Reject relative/traversal paths so a hand-edited metadata
+ * file cannot move an item outside the filesystem's intended restore target. */
+static int trash_original_path(const char *trash_path, char *out, size_t n)
+{
+    char files[PATH_MAX], info[PATH_MAX], meta[PATH_MAX];
+    if (trash_dirs(files, sizeof files, info, sizeof info) != 0) return -1;
+    snprintf(meta, sizeof meta, "%s/%s.trashinfo", info, base_name(trash_path));
+
+    FILE *f = fopen(meta, "r");
+    if (!f) return -1;
+    char buf[8192];
+    size_t len = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[len] = '\0';
+
+    char *line = strstr(buf, "Path=");
+    if (!line) return -1;
+    if (line > buf && line[-1] != '\n') return -1;
+    line += 5;
+    char *end = strpbrk(line, "\r\n");
+    if (end) *end = '\0';
+    if (*line != '/') return -1;
+
+    char *dec = url_decode(line);
+    if (!dec) return -1;
+    snprintf(out, n, "%s", dec);
+    free(dec);
+    return strchr(out, '/') == out ? 0 : -1;
+}
+
+/* Move a trashed item back to the location recorded in its .trashinfo.  Uses
+ * the same child/progress pipe as trash, including cross-device copies. */
+static int restore_path_ex(const char *path, XferCtx *c,
+                           long long item_count, long long item_bytes)
+{
+    char orig[PATH_MAX], dir[PATH_MAX], dest[PATH_MAX];
+    if (trash_original_path(path, orig, sizeof orig) != 0) return -1;
+    path_dirname(orig, dir, sizeof dir);
+    if (trash_mkdir_p(dir) != 0) return -1;
+    if (path_unique(dir, orig, dest, sizeof dest, 0) != 0) return -1;
+
+    if (rename(path, dest) != 0) {
+        if (errno != EXDEV) return -1;
+        if (xfer_copy_tree(path, dest, c) != 0) {
+            trash_remove_tree(dest);
+            return -1;
+        }
+        if (trash_remove_tree(path) != 0) {
+            trash_remove_tree(dest);
+            return -1;
+        }
+    } else {
+        c->items += item_count;
+        c->bytes += item_bytes;
+        xfer_sendf(c->fd, "P %lld %lld", c->items, c->bytes);
+    }
+
+    char files[PATH_MAX], info[PATH_MAX], meta[PATH_MAX];
+    if (trash_dirs(files, sizeof files, info, sizeof info) == 0) {
+        snprintf(meta, sizeof meta, "%s/%s.trashinfo", info, base_name(path));
+        unlink(meta);
+    }
+    return 0;
+}
+
+/* --fs-child request: u32 op (XOP_TRASH/XOP_DELETE/XOP_RESTORE), u32 count, then
  * length-framed source paths. Progress/result lines match --xfer-child. */
 static void fs_child(int fd, int op, char (*paths)[PATH_MAX], int n)
 {
@@ -4398,6 +4493,8 @@ static void fs_child(int fd, int op, char (*paths)[PATH_MAX], int n)
         xfer_sendf(fd, "N %s", name);
         int ok = op == XOP_TRASH
             ? trash_path_ex(paths[i], &ctx, counts[i], sizes[i]) == 0
+            : op == XOP_RESTORE
+            ? restore_path_ex(paths[i], &ctx, counts[i], sizes[i]) == 0
             : xfer_delete_tree(paths[i], &ctx) == 0;
         if (ok) done++;
         else failed++;
@@ -4611,8 +4708,8 @@ static void fs_op_start(App *a, int op, char (*paths)[PATH_MAX], int n)
     x->h = 220;
     snprintf(x->current, sizeof x->current, "Scanning...");
     xfer_window_schedule(a);
-    status_set(a, "%s %d item%s", op == XOP_TRASH ?
-               "Moving to Trash" : "Permanently deleting", n,
+    status_set(a, "%s %d item%s", op == XOP_TRASH ? "Moving to Trash" :
+               op == XOP_RESTORE ? "Restoring" : "Permanently deleting", n,
                n == 1 ? "" : "s");
     a->dirty = 1;
 }
@@ -4640,6 +4737,20 @@ static void do_delete(App *a)
     for (int i = 0; i < n; i++)
         snprintf(paths[i], PATH_MAX, "%s", a->ents[idx[i]].path);
     fs_op_start(a, XOP_TRASH, paths, n);
+    free(paths);
+}
+
+static void do_restore(App *a)
+{
+    int idx[512];
+    int n = selected_indices(a, idx, 512);
+    if (n == 0) return;
+    if (n > 64) n = 64;
+    char (*paths)[PATH_MAX] = calloc((size_t)n, sizeof *paths);
+    if (!paths) { status_set(a, "Not enough memory"); return; }
+    for (int i = 0; i < n; i++)
+        snprintf(paths[i], PATH_MAX, "%s", a->ents[idx[i]].path);
+    fs_op_start(a, XOP_RESTORE, paths, n);
     free(paths);
 }
 
@@ -5450,6 +5561,9 @@ static void action_activate(App *a, int id)
     case A_DELETE_PERMANENT:
         do_delete_permanent(a);
         break;
+    case A_RESTORE:
+        do_restore(a);
+        break;
     case A_RENAME:
         if (e) do_rename(a, e->path);
         break;
@@ -5614,7 +5728,9 @@ static void menu_open_root(App *a, uint32_t serial, int x, int y)
         mitem(m, 0, A_COPY_PATH, "Copy as path", "", 1);
         mitem(m, 0, A_SHORTCUT, "Create shortcut", "", 1);
         msep(m);
-        mitem(m, 0, A_DELETE, "Move to Trash", "Del", 1);
+        int in_trash = path_is_trash(a->cwd);
+        mitem(m, 0, in_trash ? A_RESTORE : A_DELETE,
+              in_trash ? "Restore" : "Move to Trash", "Del", 1);
         mitem(m, 0, A_DELETE_PERMANENT, "Delete permanently", "Shift+Del", 1);
         mitem(m, 0, A_RENAME, "Rename", "F2", 1);
         msep(m);
@@ -8609,7 +8725,9 @@ static void keyboard_key_apply(App *a, xkb_keysym_t sym, uint32_t key,
     if (alt && sym == XKB_KEY_Right) { go_hist(a, 1); return; }
     if (sym == XKB_KEY_BackSpace) { action_activate(a, A_GO_UP); return; }
     if (sym == XKB_KEY_Delete || sym == XKB_KEY_KP_Delete) {
-        action_activate(a, shift ? A_DELETE_PERMANENT : A_DELETE);
+        if (shift) action_activate(a, A_DELETE_PERMANENT);
+        else if (path_is_trash(a->cwd)) action_activate(a, A_RESTORE);
+        else action_activate(a, A_DELETE);
         return;
     }
     if (sym == XKB_KEY_F2) { action_activate(a, A_RENAME); return; }
@@ -9426,7 +9544,7 @@ static void xfer_finish(App *a, int code)
     int cut = x->cut;
     int op = x->op;
     int internal = x->internal;
-    int removes = op == XOP_TRASH || op == XOP_DELETE;
+    int removes = op == XOP_TRASH || op == XOP_DELETE || op == XOP_RESTORE;
     /* Reload only if this transfer changed the folder we are looking at.
      * Navigate elsewhere during a copy and the old code still did a full
      * rescan here, after the user had already moved on. */
@@ -9446,7 +9564,8 @@ static void xfer_finish(App *a, int code)
 
     const char *verb = op == XOP_MOVE ? "Moved" :
                        (op == XOP_TRASH ? "Trashed" :
-                        (op == XOP_DELETE ? "Deleted" : "Copied"));
+                        (op == XOP_RESTORE ? "Restored" :
+                         (op == XOP_DELETE ? "Deleted" : "Copied")));
     if (failed)
         status_set(a, "%s %d item%s, %d failed", verb, done,
                    done == 1 ? "" : "s", failed);
@@ -11676,7 +11795,8 @@ int main(int argc, char **argv)
         if (fread(&op32, sizeof op32, 1, stdin) != 1 ||
             fread(&n32, sizeof n32, 1, stdin) != 1 ||
             n32 == 0 || n32 > 64 ||
-            (op32 != XOP_TRASH && op32 != XOP_DELETE))
+            (op32 != XOP_TRASH && op32 != XOP_DELETE &&
+             op32 != XOP_RESTORE))
             return 1;
         static char paths[64][PATH_MAX];
         for (uint32_t i = 0; i < n32; i++)
