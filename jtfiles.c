@@ -1888,6 +1888,7 @@ static void search_sort(App *a);
 static void search_caret_reset(App *a);
 static void keyboard_cancel_repeat(App *a);
 static void scroll_index_into_view(App *a, int idx);
+static int  view_scroll_max(App *a);
 static void post_xfer_disarm(App *a);
 static void apply_post_xfer_selection(App *a);
 static void apply_pending_select(App *a);
@@ -2711,10 +2712,16 @@ static void dir_load(App *a, const char *path)
         status_set(a, "Cannot open %s: %s", real, strerror(errno));
         return;
     }
+    /* A rescan of the folder we are already viewing (delete, trash, inotify,
+     * F5, ...) must not yank the user back to the top.  Navigating to a
+     * different folder still starts at the first row. */
+    int same_dir = !strcmp(a->cwd, real);
+    int keep_scroll = same_dir && a->n_ents > 0;
+    int saved_scroll = a->scroll;
     /* Reloads of the folder we are viewing (including the rescan after a
      * drop) keep the frozen sort key.  Navigating elsewhere drops it, so a
      * later visit sorts by the folder's current mtime. */
-    if (strcmp(a->cwd, real)) a->sort_fix_valid = 0;
+    if (!same_dir) a->sort_fix_valid = 0;
     snprintf(a->cwd, sizeof a->cwd, "%s", real);
     watch_update(a, real);
     /* Any thumbnail rendering still in flight belongs to the old folder. */
@@ -2794,6 +2801,16 @@ static void dir_load(App *a, const char *path)
     if (was_search) a->view = a->saved_view;
 
     search_rebuild(a, 1);
+    if (keep_scroll) {
+        /* search_rebuild() resets the scroll for navigation.  Put the saved
+         * position back before post-transfer selection gets a chance to move
+         * it, so a paste still scrolls its new entries into view. */
+        int max = view_scroll_max(a);
+        a->scroll = saved_scroll;
+        if (a->scroll < 0) a->scroll = 0;
+        if (a->scroll > max) a->scroll = max;
+        scroll_snap(a);
+    }
     apply_post_xfer_selection(a);
     a->dirty = 1;
 }
