@@ -35,6 +35,8 @@
 
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
+#include <gio/gio.h>
+#include <gio/gdesktopappinfo.h>
 #include <udisks/udisks.h>
 
 #include <wayland-client.h>
@@ -1452,7 +1454,7 @@ typedef struct {
     char exec[512];
     char id[160];
     char icon[64];
-    char mime[1024];
+    char mime[2048];
 } AppEnt;
 
 typedef struct {
@@ -1680,7 +1682,10 @@ struct App {
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
     uint32_t pointer_serial;
-    int pointer_target; /* 0 none, 1 main, 2 menu */
+    /* Route clicks by the surface that actually has pointer focus; a cached
+     * target can go stale when a menu popup is destroyed under the pointer. */
+    struct wl_surface *pointer_surface;
+    int pointer_target; /* 0 none, 1 main, 2 menu, 3 dialog */
     Menu *pointer_menu;
     double pointer_x, pointer_y;
 
@@ -4932,140 +4937,136 @@ static int is_favorite(App *a, const char *path)
     return 0;
 }
 
-/* ---- Open with: applications from installed .desktop files --------- */
+/* ---- Open with: GIO-backed MIME and default application handling ----- */
 
+/* Ask GIO (shared-mime-info globs + magic + aliases), exactly like Nemo.
+ * The extension/magic fallback is only used when GIO cannot inspect the
+ * path at all; it is deliberately small. */
 static const char *mime_for(const char *name)
 {
-    const char *dot = strrchr(name, '.');
-    if (!dot) return "text/plain";
-    const char *e = dot + 1;
-    struct { const char *ext, *mime; } m[] = {
-        { "png", "image/png" }, { "jpg", "image/jpeg" },
-        { "jpeg", "image/jpeg" }, { "gif", "image/gif" },
-        { "webp", "image/webp" }, { "svg", "image/svg+xml" },
-        { "mp4", "video/mp4" }, { "mkv", "video/x-matroska" },
-        { "webm", "video/webm" }, { "mp3", "audio/mpeg" },
-        { "flac", "audio/flac" }, { "wav", "audio/x-wav" },
-        { "pdf", "application/pdf" }, { "txt", "text/plain" },
-        { "md", "text/plain" }, { "html", "text/html" },
-        { "zip", "application/zip" },
-        { "xopp", "application/x-xopp" }, { "xoj", "application/x-xoj" },
-        { "xojpp", "application/x-xojpp" }, { "xopt", "application/x-xopt" },
-    };
-    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
-        if (!strcasecmp(e, m[i].ext)) return m[i].mime;
-    return "text/plain";
+    static char mime[128];
+    mime[0] = '\0';
+    if (name && *name) {
+        GFile *file = g_file_new_for_path(name);
+        GError *err = NULL;
+        GFileInfo *info = g_file_query_info(file,
+            G_FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, G_FILE_QUERY_INFO_NONE,
+            NULL, &err);
+        if (info) {
+            const char *ct = g_file_info_get_content_type(info);
+            if (ct && *ct) snprintf(mime, sizeof mime, "%s", ct);
+            g_object_unref(info);
+        }
+        if (err) g_clear_error(&err);
+        g_object_unref(file);
+    }
+    if (!mime[0]) {
+        const char *dot = name ? strrchr(name, '.') : NULL;
+        if (dot) {
+            const char *e = dot + 1;
+            static const struct { const char *ext, *mime; } m[] = {
+                { "png", "image/png" }, { "jpg", "image/jpeg" },
+                { "jpeg", "image/jpeg" }, { "gif", "image/gif" },
+                { "webp", "image/webp" }, { "svg", "image/svg+xml" },
+                { "mp4", "video/mp4" }, { "mkv", "video/x-matroska" },
+                { "webm", "video/webm" }, { "mp3", "audio/mpeg" },
+                { "flac", "audio/flac" }, { "wav", "audio/x-wav" },
+                { "pdf", "application/pdf" }, { "txt", "text/plain" },
+                { "md", "text/plain" }, { "html", "text/html" },
+                { "zip", "application/zip" },
+                { "xopp", "application/x-xopp" }, { "xoj", "application/x-xoj" },
+                { "xojpp", "application/x-xojpp" }, { "xopt", "application/x-xopt" },
+            };
+            for (size_t i = 0; i < sizeof m / sizeof m[0]; i++)
+                if (!strcasecmp(e, m[i].ext)) {
+                    snprintf(mime, sizeof mime, "%s", m[i].mime);
+                    break;
+                }
+        }
+        if (!mime[0] && name && *name) {
+            unsigned char head[8] = { 0 };
+            int fd = open(name, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t n = read(fd, head, sizeof head);
+                close(fd);
+                if (n >= 5 && !memcmp(head, "%PDF-", 5))
+                    snprintf(mime, sizeof mime, "application/pdf");
+                else if (n >= 8 && !memcmp(head, "\211PNG\r\n\032\n", 8))
+                    snprintf(mime, sizeof mime, "image/png");
+                else if (n >= 3 && head[0] == 0xff && head[1] == 0xd8 &&
+                         head[2] == 0xff)
+                    snprintf(mime, sizeof mime, "image/jpeg");
+            }
+        }
+        if (!mime[0]) snprintf(mime, sizeof mime, "application/octet-stream");
+    }
+    return mime;
 }
 
+/* GIO owns the XDG application list: it honours XDG_DATA_DIRS, localised
+ * names, Hidden/TryExec, and user overrides by desktop id.  NoDisplay apps
+ * are intentionally kept here: GIO and Nemo include them in Open with. */
 static void apps_load(App *a)
 {
     a->n_apps = 0;
-    const char *home = getenv("HOME");
-    char dirs[3][PATH_MAX];
-    int nd = 0;
-    if (home) snprintf(dirs[nd++], sizeof dirs[0], "%s/.local/share/applications", home);
-    snprintf(dirs[nd++], sizeof dirs[0], "/usr/local/share/applications");
-    snprintf(dirs[nd++], sizeof dirs[0], "/usr/share/applications");
+    GList *list = g_app_info_get_all();
     int max = A_APP_MAX - A_APP_BASE;
-    for (int k = 0; k < nd && a->n_apps < max; k++) {
-        DIR *d = opendir(dirs[k]);
-        if (!d) continue;
-        struct dirent *de;
-        while ((de = readdir(d)) && a->n_apps < max) {
-            size_t dl = strlen(de->d_name);
-            if (dl < 9 || strcmp(de->d_name + dl - 8, ".desktop")) continue;
-            char path[PATH_MAX];
-            path_join(path, sizeof path, dirs[k], de->d_name);
-            FILE *f = fopen(path, "r");
-            if (!f) continue;
-            char line[2048];
-            char name[128] = "", exec[512] = "", icon[64] = "", mime[1024] = "";
-            int skip = 0, seen_name = 0;
-            while (fgets(line, sizeof line, f)) {
-                if (line[0] == '[' && strncmp(line, "[Desktop Entry", 14)) break;
-                char *eq = strchr(line, '=');
-                if (!eq) continue;
-                *eq = '\0';
-                char *v = eq + 1;
-                size_t vl = strlen(v);
-                while (vl && (v[vl - 1] == '\n' || v[vl - 1] == '\r')) v[--vl] = '\0';
-                if (!strcmp(line, "Name") && !seen_name) {
-                    snprintf(name, sizeof name, "%s", v); seen_name = 1;
-                } else if (!strcmp(line, "Exec")) snprintf(exec, sizeof exec, "%s", v);
-                else if (!strcmp(line, "Icon")) snprintf(icon, sizeof icon, "%s", v);
-                else if (!strcmp(line, "MimeType")) snprintf(mime, sizeof mime, "%s", v);
-                else if (!strcmp(line, "NoDisplay") || !strcmp(line, "Hidden"))
-                    if (!strcmp(v, "true") || !strcmp(v, "1")) skip = 1;
-            }
-            fclose(f);
-            if (skip || !name[0] || !exec[0]) continue;
-            AppEnt *ap = &a->apps[a->n_apps++];
-            memset(ap, 0, sizeof *ap);
-            snprintf(ap->name, sizeof ap->name, "%s", name);
-            snprintf(ap->exec, sizeof ap->exec, "%s", exec);
-            snprintf(ap->icon, sizeof ap->icon, "%s", icon);
-            snprintf(ap->id, sizeof ap->id, "%s", de->d_name);
-            snprintf(ap->mime, sizeof ap->mime, "%s", mime);
+    for (GList *it = list; it && a->n_apps < max; it = it->next) {
+        GAppInfo *info = it->data;
+        const char *id = g_app_info_get_id(info);
+        const char *name = g_app_info_get_name(info);
+        const char *exec = g_app_info_get_executable(info);
+        if (!id || !*id || !name || !*name || !exec || !*exec) continue;
+        const char *icon = "", *mime = "";
+        if (G_IS_DESKTOP_APP_INFO(info)) {
+            GDesktopAppInfo *desktop = G_DESKTOP_APP_INFO(info);
+            const char *v = g_desktop_app_info_get_string(desktop, "Icon");
+            if (v) icon = v;
+            v = g_desktop_app_info_get_string(desktop, "MimeType");
+            if (v) mime = v;
         }
-        closedir(d);
+        AppEnt *ap = &a->apps[a->n_apps++];
+        memset(ap, 0, sizeof *ap);
+        snprintf(ap->name, sizeof ap->name, "%s", name);
+        snprintf(ap->exec, sizeof ap->exec, "%s", exec);
+        snprintf(ap->icon, sizeof ap->icon, "%s", icon);
+        snprintf(ap->id, sizeof ap->id, "%s", id);
+        snprintf(ap->mime, sizeof ap->mime, "%s", mime);
     }
+    g_list_free_full(list, g_object_unref);
 }
 
+/* GIO handles Exec field codes, quoting, Terminal=true, DBusActivatable and
+ * launch errors, so we never interpret Exec= ourselves. */
 static void launch_app(App *a, int index, const char *path)
 {
     if (index < 0 || index >= a->n_apps) return;
-    const char *src = a->apps[index].exec;
-    char *argv[32];
-    int n = 0;
-    char word[512];
-    int wi = 0, quote = 0;
-    int substituted = 0;
-    for (const char *p = src; ; p++) {
-        if (*p == '"' || *p == '\'') { quote = quote ? 0 : *p; continue; }
-        if (*p && (!isspace((unsigned char)*p) || quote)) {
-            if (*p == '%' && p[1] && strchr("fuFU", p[1])) {
-                if (wi == 0) {
-                    snprintf(word, sizeof word, "%s", path);
-                    wi = (int)strlen(word);
-                    substituted = 1;
-                }
-                p++;
-                continue;
-            }
-            if (wi < (int)sizeof word - 1) word[wi++] = *p;
-        } else if (wi > 0) {
-            word[wi] = '\0';
-            if (n < 30) argv[n++] = strdup(word);
-            wi = 0;
+    AppEnt *ap = &a->apps[index];
+    GDesktopAppInfo *info = g_desktop_app_info_new(ap->id);
+    if (!info) {
+        status_set(a, "Cannot open with %s: application is unavailable",
+                   ap->name);
+        return;
+    }
+    GError *err = NULL;
+    GFile *file = path && *path ? g_file_new_for_path(path) : NULL;
+    GList *files = file ? g_list_append(NULL, file) : NULL;
+    gboolean ok = g_app_info_launch(G_APP_INFO(info), files, NULL, &err);
+    if (file) {
+        g_object_unref(file);
+        g_list_free(files);
+    }
+    g_object_unref(info);
+    if (!ok) {
+        if (err) {
+            status_set(a, "Cannot open with %s: %s", ap->name, err->message);
+            g_clear_error(&err);
+        } else {
+            status_set(a, "Cannot open with %s", ap->name);
         }
-        if (!*p) break;
+        return;
     }
-    if (wi > 0) {
-        word[wi] = '\0';
-        if (n < 30) argv[n++] = strdup(word);
-    }
-    if (!substituted && n < 30 && path) argv[n++] = strdup(path);
-    argv[n] = NULL;
-    spawn_detached((const char *const *)argv);
-    for (int i = 0; i < n; i++) free(argv[i]);
-    status_set(a, "Opening with %s", a->apps[index].name);
-}
-
-/* 2 = declares this MIME type, 1 = explicit generic handler, 0 = unrelated.
- * Desktop files with no MimeType line are deliberately not treated as
- * generic handlers: they were burying real matches like Xournal++ under a
- * pile of settings/utility apps in Open with. */
-static int app_mime_rank(const AppEnt *ap, const char *mime)
-{
-    if (!mime || !mime[0] || !ap->mime[0]) return 0;
-    if (strstr(ap->mime, mime)) return 2;
-    if (strstr(ap->mime, "*/*")) return 1;
-    return 0;
-}
-
-static int app_supports_mime(const AppEnt *ap, const char *mime)
-{
-    return app_mime_rank(ap, mime) > 0;
+    status_set(a, "Opening with %s", ap->name);
 }
 
 static void default_app_put(App *a, const char *mime, const char *id)
@@ -5085,26 +5086,167 @@ static void default_app_put(App *a, const char *mime, const char *id)
     a->n_defaults++;
 }
 
-static void default_app_set(App *a, const char *mime, const char *id)
-{
-    default_app_put(a, mime, id);
-    state_save(a);
-}
-
-static const char *default_app_id(App *a, const char *mime)
-{
-    if (!mime || !mime[0]) return "";
-    for (int i = 0; i < a->n_defaults; i++)
-        if (!strcmp(a->defaults[i].mime, mime)) return a->defaults[i].id;
-    return "";
-}
-
 static int find_app_by_id(App *a, const char *id)
 {
     if (!id || !id[0]) return -1;
     for (int i = 0; i < a->n_apps; i++)
         if (!strcmp(a->apps[i].id, id)) return i;
     return -1;
+}
+
+static void default_app_set(App *a, const char *mime, const char *id)
+{
+    default_app_put(a, mime, id);
+    /* Write the desktop-wide association too, so Nemo/GIO see the same
+     * default.  Our own state stays as a fallback if GIO is unavailable. */
+    GDesktopAppInfo *info = g_desktop_app_info_new(id);
+    if (info) {
+        GError *err = NULL;
+        g_app_info_set_as_default_for_type(G_APP_INFO(info), mime, &err);
+        if (err) g_clear_error(&err);
+        g_object_unref(info);
+    }
+    state_save(a);
+}
+
+static const char *default_app_id(App *a, const char *mime)
+{
+    static char system[160];
+    system[0] = '\0';
+    if (!mime || !mime[0]) return "";
+    for (int i = 0; i < a->n_defaults; i++) {
+        if (strcmp(a->defaults[i].mime, mime)) continue;
+        const char *id = a->defaults[i].id;
+        /* Forget stale remembered defaults instead of failing to open. */
+        GDesktopAppInfo *info = g_desktop_app_info_new(id);
+        if (info) {
+            g_object_unref(info);
+            return id;
+        }
+        break;
+    }
+    GAppInfo *info = g_app_info_get_default_for_type(mime, FALSE);
+    if (info) {
+        const char *id = g_app_info_get_id(info);
+        if (id && *id) snprintf(system, sizeof system, "%s", id);
+        g_object_unref(info);
+    }
+    return system;
+}
+
+/* Add an app GIO knows about but our metadata list did not (rare). */
+static int app_ensure(App *a, GAppInfo *info)
+{
+    const char *id = g_app_info_get_id(info);
+    if (!id || !*id) return -1;
+    int index = find_app_by_id(a, id);
+    if (index >= 0) return index;
+    if (a->n_apps >= A_APP_MAX - A_APP_BASE) return -1;
+    AppEnt *ap = &a->apps[a->n_apps++];
+    memset(ap, 0, sizeof *ap);
+    snprintf(ap->id, sizeof ap->id, "%s", id);
+    const char *v = g_app_info_get_name(info);
+    if (v) snprintf(ap->name, sizeof ap->name, "%s", v);
+    v = g_app_info_get_executable(info);
+    if (v) snprintf(ap->exec, sizeof ap->exec, "%s", v);
+    if (G_IS_DESKTOP_APP_INFO(info)) {
+        GDesktopAppInfo *desktop = G_DESKTOP_APP_INFO(info);
+        v = g_desktop_app_info_get_string(desktop, "Icon");
+        if (v) snprintf(ap->icon, sizeof ap->icon, "%s", v);
+        v = g_desktop_app_info_get_string(desktop, "MimeType");
+        if (v) snprintf(ap->mime, sizeof ap->mime, "%s", v);
+    }
+    return a->n_apps - 1;
+}
+
+/* 4 = exact/alias declaration, 3 = "type / *" wildcard, 2 = legacy generic,
+ * 1 = GIO-associated with no declared MimeType, 0 = unrelated. */
+static int app_mime_rank(const AppEnt *ap, const char *mime)
+{
+    if (!ap || !mime || !mime[0]) return 0;
+    if (!ap->mime[0]) return 1;
+    char list[2048];
+    snprintf(list, sizeof list, "%s", ap->mime);
+    char *save = NULL;
+    int best = 0;
+    for (char *tok = strtok_r(list, ";", &save); tok;
+         tok = strtok_r(NULL, ";", &save)) {
+        while (isspace((unsigned char)*tok)) tok++;
+        char *end = tok + strlen(tok);
+        while (end > tok && isspace((unsigned char)end[-1])) *--end = '\0';
+        if (!*tok) continue;
+        size_t len = strlen(tok);
+        if (!strcmp(tok, "*/*")) {
+            if (best < 2) best = 2;
+        } else if (len > 2 && tok[len - 2] == '/' && tok[len - 1] == '*') {
+            size_t type = strcspn(mime, "/");
+            if (type && !strncmp(tok, mime, type) && tok[type] == '/' &&
+                tok[type + 1] == '*' && tok[type + 2] == '\0' && best < 3)
+                best = 3;
+        } else if (!strcasecmp(tok, mime) ||
+                   g_content_type_equals(mime, tok)) {
+            best = 4;
+        }
+    }
+    return best;
+}
+
+static int choice_has(const int *v, int n, int index)
+{
+    for (int i = 0; i < n; i++) if (v[i] == index) return 1;
+    return 0;
+}
+
+static int choice_score(const App *a, int index, const char *mime,
+                        const char *def)
+{
+    int score = app_mime_rank(&a->apps[index], mime);
+    if (def && a->apps[index].id[0] && !strcmp(a->apps[index].id, def))
+        score = 5;
+    return score;
+}
+
+/* Insertion sort keeps the default first, then exact matches, then the rest,
+ * each bucket ordered by display name like Nemo's application_compare. */
+static void choices_sort(App *a, int *v, int n, const char *mime,
+                         const char *def)
+{
+    for (int i = 1; i < n; i++) {
+        int cur = v[i], j = i;
+        while (j > 0) {
+            int prev = v[j - 1];
+            int sc = choice_score(a, cur, mime, def);
+            int sp = choice_score(a, prev, mime, def);
+            int before = sc > sp || (sc == sp &&
+                g_utf8_collate(a->apps[cur].name, a->apps[prev].name) < 0);
+            if (!before) break;
+            v[j] = prev;
+            j--;
+        }
+        v[j] = cur;
+    }
+}
+
+static int app_choices_for_mime(App *a, const char *mime, int *out, int max)
+{
+    if (!a->n_apps) apps_load(a);
+    if (!mime || !mime[0] || max <= 0) return 0;
+    int n = 0;
+    const char *def = default_app_id(a, mime);
+    GList *list = g_app_info_get_all_for_type(mime);
+    for (GList *it = list; it && n < max; it = it->next) {
+        int index = app_ensure(a, it->data);
+        if (index >= 0 && !choice_has(out, n, index)) out[n++] = index;
+    }
+    g_list_free_full(list, g_object_unref);
+    for (int i = 0; i < a->n_apps && n < max; i++) {
+        /* Empty MimeType only counts when GIO associated the app above. */
+        if (!a->apps[i].mime[0] ||
+            app_mime_rank(&a->apps[i], mime) <= 0) continue;
+        if (!choice_has(out, n, i)) out[n++] = i;
+    }
+    choices_sort(a, out, n, mime, def);
+    return n;
 }
 
 static void choose_default_dialog(App *a, const char *path, int launch_after)
@@ -5119,24 +5261,20 @@ static void choose_default_dialog(App *a, const char *path, int launch_after)
     Dialog *d = &a->dialog;
     d->launch_after = launch_after;
     int current = find_app_by_id(a, default_app_id(a, mime));
-#define ADD_CHOICE(rank) do {                                             \
-        for (int i = 0; i < a->n_apps &&                                  \
-             d->nchoices < A_APP_MAX - A_APP_BASE; i++) {                 \
-            if (app_mime_rank(&a->apps[i], mime) != (rank)) continue;      \
-            d->choices[d->nchoices++] = i;                                 \
-            if (i == current) d->selected = d->nchoices - 1;               \
-        }                                                                 \
-    } while (0)
-    ADD_CHOICE(2);
-    if (d->nchoices == 0) ADD_CHOICE(1);
-#undef ADD_CHOICE
+    d->nchoices = app_choices_for_mime(a, mime, d->choices,
+                                       A_APP_MAX - A_APP_BASE);
+    for (int i = 0; i < d->nchoices; i++) {
+        if (d->choices[i] != current) continue;
+        d->selected = i;
+        break;
+    }
     if (d->selected < 0 && d->nchoices > 0) d->selected = 0;
     if (d->nchoices == 0)
         status_set(a, "No compatible applications found");
     a->dirty = 1;
 }
 
-/* Open with the remembered app, or ask once when no default is set. */
+/* Use GIO's system default when there is one; otherwise ask once. */
 static void open_default_or_choose(App *a, const char *path)
 {
     if (!path || !*path) return;
@@ -5150,8 +5288,8 @@ static void open_default_or_choose(App *a, const char *path)
             return;
         }
     }
-    for (int i = 0; i < a->n_apps; i++) {
-        if (!app_supports_mime(&a->apps[i], mime)) continue;
+    int choices[A_APP_MAX - A_APP_BASE];
+    if (app_choices_for_mime(a, mime, choices, A_APP_MAX - A_APP_BASE) > 0) {
         choose_default_dialog(a, path, 1);
         return;
     }
@@ -5531,23 +5669,20 @@ static void menu_build_sub(App *a, Menu *parent, int idx, uint32_t serial)
         const char *path = NULL;
         if (a->ctx_kind == CTX_FILE && a->ctx_index >= 0 && a->ctx_index < a->n_ents)
             path = a->ents[a->ctx_index].path;
-        if (path && a->n_apps == 0) apps_load(a);
         const char *mime = path ? mime_for(path) : "";
         int current = path ? find_app_by_id(a, default_app_id(a, mime)) : -1;
+        int choices[A_APP_MAX - A_APP_BASE];
+        int count = path ? app_choices_for_mime(a, mime, choices,
+                                                A_APP_MAX - A_APP_BASE) : 0;
         Menu tmp; memset(&tmp, 0, sizeof tmp);
-#define ADD_APPS(rank) do {                                               \
-        for (int i = 0; i < a->n_apps && tmp.n < A_APP_MAX - A_APP_BASE; i++) { \
-            if (app_mime_rank(&a->apps[i], mime) != (rank)) continue;       \
-            char label[96];                                               \
-            snprintf(label, sizeof label, "%s%s", a->apps[i].name,         \
-                     i == current ? " (default)" : "");                    \
-            MenuItem *ap = mitem(&tmp, 0, A_APP_BASE + i, label, "", 1);    \
-            snprintf(ap->icon, sizeof ap->icon, "%s", a->apps[i].icon);     \
-        }                                                                 \
-    } while (0)
-        ADD_APPS(2);
-        if (!tmp.n) ADD_APPS(1);
-#undef ADD_APPS
+        for (int i = 0; i < count && tmp.n < MENU_MAX_ITEMS - 2; i++) {
+            int index = choices[i];
+            char label[96];
+            snprintf(label, sizeof label, "%s%s", a->apps[index].name,
+                     index == current ? " (default)" : "");
+            MenuItem *ap = mitem(&tmp, 0, A_APP_BASE + index, label, "", 1);
+            snprintf(ap->icon, sizeof ap->icon, "%s", a->apps[index].icon);
+        }
         if (!tmp.n) mitem(&tmp, 0, A_CHOOSE_DEFAULT,
                           "Default application", "", path != NULL);
         else {
@@ -8204,10 +8339,14 @@ static void pointer_enter(void *data, struct wl_pointer *pointer,
     a->cursor_serial = serial;
     a->pointer_x = wl_fixed_to_double(sx);
     a->pointer_y = wl_fixed_to_double(sy);
+    a->pointer_surface = surface;
     a->pointer_menu = menu_find_surface_r(a->menu, surface);
-    a->pointer_target = surface == a->surface ? 1 :
-                        (a->pointer_menu ? 2 :
-                         (a->dlg.surface && surface == a->dlg.surface ? 3 : 0));
+    /* Check the dialog first: a stale menu pointer must never swallow input
+     * meant for the default-app panel. */
+    a->pointer_target = a->dialog.type && a->dlg.surface &&
+                        surface == a->dlg.surface ? 3 :
+                        surface == a->surface ? 1 :
+                        (a->pointer_menu ? 2 : 0);
     if (a->pointer_menu) {
         a->pointer_menu->px = a->pointer_x;
         a->pointer_menu->py = a->pointer_y;
@@ -8229,6 +8368,7 @@ static void pointer_leave(void *data, struct wl_pointer *pointer,
     }
     if (a->sb_drag) { a->sb_drag = 0; a->dirty = 1; }
     if (a->sb_hover) { a->sb_hover = 0; a->dirty = 1; }
+    a->pointer_surface = NULL;
     a->pointer_target = 0;
     a->pointer_menu = NULL;
     a->hover_row = -1;
@@ -8559,12 +8699,32 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
     }
     if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
 
-    if (a->pointer_target == 2 && a->pointer_menu) {
-        Menu *m = a->pointer_menu;
+    /* Trust the surface the compositor says has focus over the cached enum.
+     * Popup teardown can make the cached value stale at the exact moment a
+     * newly opened dialog receives its first click. */
+    int target = 0;
+    Menu *pm = a->pointer_menu;
+    if (a->pointer_surface) {
+        if (a->dialog.type && a->dlg.surface &&
+            a->pointer_surface == a->dlg.surface)
+            target = 3;
+        else if (a->pointer_surface == a->surface)
+            target = 1;
+        else {
+            if (!pm && a->menu)
+                pm = menu_find_surface_r(a->menu, a->pointer_surface);
+            if (pm) target = 2;
+        }
+    }
+    a->pointer_target = target;
+    a->pointer_menu = pm;
+
+    if (target == 2 && pm) {
+        Menu *m = pm;
         /* Right/middle clicking the popup does nothing and leaves it open. */
         if (button != BTN_LEFT) return;
         int idx = menu_hit(m, m->px, m->py);
-        if (button != BTN_LEFT || idx < 0) {
+        if (idx < 0) {
             /* The grab delivers outside clicks to the popup surface. */
             menu_close_tree(a);
         } else {
@@ -8572,17 +8732,16 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
         }
         return;
     }
-    if (a->pointer_target == 3) {
-        if (state == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT &&
-            a->dialog.type)
+    if (target == 3) {
+        if (button == BTN_LEFT && a->dialog.type)
             dialog_click(a, a->pointer_x, a->pointer_y);
         return;
     }
-    if (a->menu && a->pointer_target == 1) {
+    if (a->menu && target == 1) {
         menu_close_tree(a);
         return;
     }
-    if (a->pointer_target != 1) return;
+    if (target != 1) return;
     /* The dialog is a separate toplevel; ignore clicks that land on the
      * main window while it is open. */
     if (a->dialog.type) return;
@@ -9380,6 +9539,11 @@ static void dialog_window_open(App *a)
     DialogWin *d = &a->dlg;
     if (!a->dialog.type || !a->compositor || !a->wm_base) return;
     d->app = a;
+    /* A click that opened this dialog may have left the pointer routed to a
+     * now-destroyed popup surface.  Clear it so the first click on the dialog
+     * is delivered to the dialog itself. */
+    a->pointer_target = 0;
+    a->pointer_menu = NULL;
     d->w = 460;
     d->h = dialog_height(a->dialog.type);
 

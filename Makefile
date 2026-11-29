@@ -1,5 +1,5 @@
 CC ?= cc
-PKGS = cairo pangocairo wayland-client xkbcommon udisks2
+PKGS = cairo pangocairo wayland-client xkbcommon udisks2 gio-unix-2.0
 PROTO_DIR := protocols
 SRC_DIR := src
 
