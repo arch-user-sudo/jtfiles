@@ -3,7 +3,8 @@
  *
  * Wayland + xdg-shell + cairo + Pango. No X11, no GTK, no Qt.
  * Icons are drawn in code with Cairo/Pango and follow the live accent.
- * Image/video thumbnails are rendered with ffmpeg straight into Cairo.
+ * Image/video thumbnails are rendered with ffmpeg and PDFs with poppler,
+ * straight into Cairo.
  *
  *   make
  *   ./jtfiles
@@ -37,6 +38,7 @@
 #include <pango/pangocairo.h>
 #include <gio/gio.h>
 #include <gio/gdesktopappinfo.h>
+#include <poppler/glib/poppler.h>
 #include <udisks/udisks.h>
 
 #include <wayland-client.h>
@@ -1431,6 +1433,8 @@ typedef struct {
     cairo_surface_t *sf;
     unsigned long long used;
     unsigned long long seen;   /* paint frame that last asked for this thumb */
+    unsigned retries;          /* consecutive render failures */
+    unsigned long long retry_frame; /* earliest paint allowed to retry */
 } ThumbEnt;
 
 typedef struct {
@@ -2458,7 +2462,7 @@ static void fmt_date(char *out, size_t n, time_t t)
 static const char *ext_icon(const char *name)
 {
     const char *dot = strrchr(name, '.');
-    if (!dot || dot == name) return "text-x-generic";
+    if (!dot || dot == name) return NULL;
     const char *e = dot + 1;
     struct { const char *ext, *icon; } map[] = {
         { "txt", "text-x-generic" }, { "md", "text-x-generic" },
@@ -2487,7 +2491,7 @@ static const char *ext_icon(const char *name)
     };
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
         if (!strcasecmp(e, map[i].ext)) return map[i].icon;
-    return "text-x-generic";
+    return NULL;
 }
 
 /* Build the built-in quick-access rows identically for drawing, click hit
@@ -2544,9 +2548,16 @@ static void entry_icon(Entry *e)
 {
     if (e->is_dir) snprintf(e->icon, sizeof e->icon, "%s", place_icon(e->path));
     else if (e->is_link) snprintf(e->icon, sizeof e->icon, "%s", "folder-symlink");
-    else if (S_ISREG(e->mode) && (e->mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
-        snprintf(e->icon, sizeof e->icon, "%s", "application-x-executable");
-    else snprintf(e->icon, sizeof e->icon, "%s", ext_icon(e->name));
+    else {
+        /* Known file types win over the executable bit, matching jtwpi: a
+         * PDF that happens to be mode 755 still gets a PDF preview. */
+        const char *icon = ext_icon(e->name);
+        if (!icon)
+            icon = S_ISREG(e->mode) &&
+                   (e->mode & (S_IXUSR | S_IXGRP | S_IXOTH))
+                       ? "application-x-executable" : "text-x-generic";
+        snprintf(e->icon, sizeof e->icon, "%s", icon);
+    }
 }
 
 static void entry_type(Entry *e)
@@ -6129,10 +6140,84 @@ static cairo_surface_t *png_surface_from_mem(const unsigned char *buf,
     return sf;
 }
 
+/* Render the first page of a PDF with poppler. White background, same output
+ * contract as the ffmpeg path: an ARGB32 Cairo surface for the PNG cache. */
+/* poppler is not safe to drive from several worker threads at once; a bad
+ * page can otherwise leave a half-rendered surface that looks like a missing
+ * thumbnail. Keep all document/page work under one lock. */
+static pthread_mutex_t pdf_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static cairo_surface_t *thumb_render_pdf_locked(const char *path, int px)
+{
+    GError *err = NULL;
+    char *uri = g_filename_to_uri(path, NULL, &err);
+    if (!uri) {
+        if (err) g_clear_error(&err);
+        return NULL;
+    }
+    PopplerDocument *doc = poppler_document_new_from_file(uri, NULL, &err);
+    g_free(uri);
+    if (!doc) {
+        if (err) g_clear_error(&err);
+        return NULL;
+    }
+    PopplerPage *page = poppler_document_get_page(doc, 0);
+    if (!page) {
+        g_object_unref(doc);
+        return NULL;
+    }
+
+    double pw = 1.0, ph = 1.0;
+    poppler_page_get_size(page, &pw, &ph);
+    int dim = px & ~1;
+    if (dim < 16) dim = 16;
+    if (dim > 256) dim = 256;
+    double side = pw > ph ? pw : ph;
+    double scale = dim / side;
+    int iw = (int)lround(pw * scale);
+    int ih = (int)lround(ph * scale);
+    if (iw < 1) iw = 1;
+    if (ih < 1) ih = 1;
+
+    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                     iw, ih);
+    if (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS) {
+        cairo_t *cr = cairo_create(sf);
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_paint(cr);
+        cairo_scale(cr, scale, scale);
+        poppler_page_render(page, cr);
+        cairo_show_page(cr);
+        cairo_destroy(cr);
+        if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(sf);
+            sf = NULL;
+        }
+    } else if (sf) {
+        cairo_surface_destroy(sf);
+        sf = NULL;
+    }
+    g_object_unref(page);
+    g_object_unref(doc);
+    return sf;
+}
+
+static cairo_surface_t *thumb_render_pdf(const char *path, int px)
+{
+    pthread_mutex_lock(&pdf_mu);
+    cairo_surface_t *sf = thumb_render_pdf_locked(path, px);
+    pthread_mutex_unlock(&pdf_mu);
+    return sf;
+}
+
 /* Render a still frame of an image or video with ffmpeg, straight into a
  * Cairo surface. No GStreamer, no GTK, no temporary thumbnail files. */
 static cairo_surface_t *thumb_render(const char *path, int px)
 {
+    const char *dot = strrchr(path, '.');
+    if (dot && !strcasecmp(dot, ".pdf"))
+        return thumb_render_pdf(path, px);
+
     int dim = px & ~1;
     if (dim < 16) dim = 16;
     if (dim > 256) dim = 256;
@@ -6470,10 +6555,19 @@ static void thumb_wake_drain(void)
     while (read(thumb_wake[0], buf, sizeof buf) > 0) {}
 }
 
+/* Failed previews are retried with exponential backoff (in paint frames, so
+ * hidden entries cost nothing) instead of being cached as permanent blanks. */
+static unsigned long long thumb_retry_delay(unsigned retries)
+{
+    unsigned shift = retries < 7 ? retries : 7;
+    return 4ULL << shift;
+}
+
 static int thumb_collect(App *a)
 {
     int applied = 0, counts_changed = 0;
     unsigned gen = atomic_load_explicit(&g_thumb_gen, memory_order_relaxed);
+    unsigned long long frame = a->thumb_frame ? a->thumb_frame : 1;
     for (;;) {
         pthread_mutex_lock(&thumb_mu);
         ThumbRes *r = thumb_res_head;
@@ -6522,6 +6616,13 @@ static int thumb_collect(App *a)
                 t->sf = r->sf;
                 r->sf = NULL;
                 t->failed = !t->sf;
+                if (t->failed) {
+                    t->retries++;
+                    t->retry_frame = frame + thumb_retry_delay(t->retries);
+                } else {
+                    t->retries = 0;
+                    t->retry_frame = 0;
+                }
                 t->state = 2;
                 t->used = ++a->thumb_clock;
                 applied = 1;
@@ -6557,7 +6658,8 @@ static cairo_surface_t *thumbnail_get(App *a, Entry *e, double logical)
        .iso files to ffmpeg. */
     if (strstr(e->icon, "cd-image") || strstr(e->name, ".iso"))
         return NULL;
-    if (!(strstr(e->icon, "image") || strstr(e->icon, "video")))
+    if (!(strstr(e->icon, "image") || strstr(e->icon, "video") ||
+          strstr(e->icon, "pdf")))
         return NULL;
 
     int px = (int)ceil(logical * (double)a->scale);
@@ -6572,6 +6674,22 @@ static cairo_surface_t *thumbnail_get(App *a, Entry *e, double logical)
             t->size == e->size && !strcmp(t->path, e->path)) {
             t->used = ++a->thumb_clock;
             t->seen = frame;
+            if (t->failed && frame >= t->retry_frame) {
+                t->state = 1;
+                t->gen = gen;
+                t->failed = 0;
+                if (t->sf) {
+                    cairo_surface_destroy(t->sf);
+                    t->sf = NULL;
+                }
+                if (!thumb_submit(t->path, t->mtime, t->size, px, gen)) {
+                    t->state = 2;
+                    t->failed = 1;
+                    t->retries++;
+                    t->retry_frame = frame + thumb_retry_delay(t->retries);
+                }
+                return NULL;
+            }
             return t->sf;
         }
     }
@@ -6625,6 +6743,8 @@ static cairo_surface_t *thumbnail_get(App *a, Entry *e, double logical)
     t->gen = gen;
     t->state = 1;
     t->failed = 0;
+    t->retries = 0;
+    t->retry_frame = 0;
     t->sf = NULL;
     t->used = ++a->thumb_clock;
     t->seen = frame;
