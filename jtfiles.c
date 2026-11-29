@@ -1399,7 +1399,6 @@ enum {
 #define A_APP_BASE 1000
 #define A_APP_MAX  1300
 #define MENU_MAX_ITEMS 320
-#define DEFAULT_APP_MAX 64
 #define APP_CHOICE_ROWS 9
 
 typedef struct {
@@ -1456,11 +1455,6 @@ typedef struct {
     char icon[64];
     char mime[2048];
 } AppEnt;
-
-typedef struct {
-    char mime[128];
-    char id[160];
-} DefaultApp;
 
 typedef struct {
     int kind; /* 0 action, 1 separator, 2 submenu, 3 check */
@@ -1852,9 +1846,6 @@ struct App {
 
     AppEnt apps[A_APP_MAX - A_APP_BASE];
     int n_apps;
-    DefaultApp defaults[DEFAULT_APP_MAX];
-    int n_defaults;
-
     Job jobs[8];
     int n_jobs;
     Transfer xfer;
@@ -1898,6 +1889,21 @@ struct App {
 
     volatile sig_atomic_t signal_quit;
 };
+
+/* The default-app chooser is painted on the main surface instead of a second
+ * toplevel. It is usually opened from a menu popup, which still holds the
+ * pointer grab while the new window is created; a fresh toplevel can miss that
+ * focus handoff and silently swallow every click. Drawing it on the surface
+ * that already has pointer focus makes the whole panel reliably clickable. */
+static void default_dialog_origin(const App *a, double *x, double *y)
+{
+    double w = 460.0;
+    double h = (double)dialog_height(5);
+    *x = (a->WIN_W - w) / 2.0;
+    *y = (a->WIN_H - h) / 2.0;
+    if (*x < 0.0) *x = 0.0;
+    if (*y < 0.0) *y = 0.0;
+}
 
 static App *g_app_signal;
 
@@ -4037,7 +4043,7 @@ static void dialog_open(App *a, int type, const char *title,
                         const char *text, const char *path);
 static void state_save(App *a);
 static void launch_app(App *a, int index, const char *path);
-static void default_app_set(App *a, const char *mime, const char *id);
+static int default_app_set(App *a, const char *mime, const char *id);
 
 typedef struct {
     int fd;
@@ -4812,6 +4818,11 @@ static void do_delete_permanent(App *a)
 static void dialog_open(App *a, int type, const char *title,
                         const char *text, const char *path)
 {
+    if (type == 5) {
+        /* Drop any earlier toplevel dialog before switching to the in-surface
+         * chooser, so the old window cannot stay mapped with stale content. */
+        dialog_window_close(a);
+    }
     memset(&a->dialog, 0, sizeof a->dialog);
     if (type != 4) g_delete_n = 0;
     a->dialog.type = type;
@@ -4820,7 +4831,13 @@ static void dialog_open(App *a, int type, const char *title,
     if (path) snprintf(a->dialog.path, sizeof a->dialog.path, "%s", path);
     a->dialog.cursor = (int)strlen(a->dialog.text);
     a->dirty = 1;
-    dialog_window_open(a);
+    if (type == 5) {
+        /* No new surface means no focus handoff to wait for. */
+        a->pointer_menu = NULL;
+        a->pointer_target = a->pointer_surface == a->surface ? 1 : 0;
+    } else {
+        dialog_window_open(a);
+    }
 }
 
 static void do_rename(App *a, const char *path)
@@ -4842,9 +4859,12 @@ static void dialog_commit(App *a)
         if (d->selected >= 0 && d->selected < d->nchoices) {
             int index = d->choices[d->selected];
             if (index >= 0 && index < a->n_apps) {
-                default_app_set(a, d->text, a->apps[index].id);
-                status_set(a, "Default app for %s: %s", d->text,
-                           a->apps[index].name);
+                if (default_app_set(a, d->text, a->apps[index].id))
+                    status_set(a, "Default app for %s: %s", d->text,
+                               a->apps[index].name);
+                else
+                    status_set(a, "Could not save default app for %s",
+                               d->text);
                 if (d->launch_after && d->path[0])
                     launch_app(a, index, d->path);
             }
@@ -5069,23 +5089,6 @@ static void launch_app(App *a, int index, const char *path)
     status_set(a, "Opening with %s", ap->name);
 }
 
-static void default_app_put(App *a, const char *mime, const char *id)
-{
-    if (!mime || !mime[0] || !id || !id[0]) return;
-    for (int i = 0; i < a->n_defaults; i++) {
-        if (!strcmp(a->defaults[i].mime, mime)) {
-            snprintf(a->defaults[i].id, sizeof a->defaults[i].id, "%s", id);
-            return;
-        }
-    }
-    if (a->n_defaults >= DEFAULT_APP_MAX) return;
-    snprintf(a->defaults[a->n_defaults].mime,
-             sizeof a->defaults[a->n_defaults].mime, "%s", mime);
-    snprintf(a->defaults[a->n_defaults].id,
-             sizeof a->defaults[a->n_defaults].id, "%s", id);
-    a->n_defaults++;
-}
-
 static int find_app_by_id(App *a, const char *id)
 {
     if (!id || !id[0]) return -1;
@@ -5094,37 +5097,29 @@ static int find_app_by_id(App *a, const char *id)
     return -1;
 }
 
-static void default_app_set(App *a, const char *mime, const char *id)
+/* Defaults live only in the user's XDG mimeapps.list, which is the same
+ * store Nemo and every other GIO/GTK app use.  No private per-app list is
+ * consulted, so jtfiles and jtwpi can never disagree about a default. */
+static int default_app_set(App *a, const char *mime, const char *id)
 {
-    default_app_put(a, mime, id);
-    /* Write the desktop-wide association too, so Nemo/GIO see the same
-     * default.  Our own state stays as a fallback if GIO is unavailable. */
+    (void)a;
+    if (!mime || !*mime || !id || !*id) return 0;
     GDesktopAppInfo *info = g_desktop_app_info_new(id);
-    if (info) {
-        GError *err = NULL;
-        g_app_info_set_as_default_for_type(G_APP_INFO(info), mime, &err);
-        if (err) g_clear_error(&err);
-        g_object_unref(info);
-    }
-    state_save(a);
+    if (!info) return 0;
+    GError *err = NULL;
+    gboolean ok = g_app_info_set_as_default_for_type(G_APP_INFO(info), mime,
+                                                     &err);
+    if (err) g_clear_error(&err);
+    g_object_unref(info);
+    return ok ? 1 : 0;
 }
 
 static const char *default_app_id(App *a, const char *mime)
 {
+    (void)a;
     static char system[160];
     system[0] = '\0';
     if (!mime || !mime[0]) return "";
-    for (int i = 0; i < a->n_defaults; i++) {
-        if (strcmp(a->defaults[i].mime, mime)) continue;
-        const char *id = a->defaults[i].id;
-        /* Forget stale remembered defaults instead of failing to open. */
-        GDesktopAppInfo *info = g_desktop_app_info_new(id);
-        if (info) {
-            g_object_unref(info);
-            return id;
-        }
-        break;
-    }
     GAppInfo *info = g_app_info_get_default_for_type(mime, FALSE);
     if (info) {
         const char *id = g_app_info_get_id(info);
@@ -8109,6 +8104,11 @@ static int app_draw(App *a)
     draw_files(a, cr);
     draw_scrollbar(a, cr);
     draw_status(a, cr);
+    if (a->dialog.type == 5) {
+        double ox, oy;
+        default_dialog_origin(a, &ox, &oy);
+        draw_dialog_content(a, cr, ox, oy);
+    }
 
     cairo_destroy(cr);
     cairo_surface_flush(surf);
@@ -8385,6 +8385,7 @@ static void pointer_motion(void *data, struct wl_pointer *pointer,
     App *a = data;
     a->pointer_x = wl_fixed_to_double(sx);
     a->pointer_y = wl_fixed_to_double(sy);
+    if (a->dialog.type == 5) { update_cursor(a); return; }
     if (a->pointer_target == 3) { update_cursor(a); return; }
     if (a->dnd_pending && a->pointer_target == 1) {
         int dx = (int)a->pointer_x - a->dnd_press_x;
@@ -8742,8 +8743,14 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
         return;
     }
     if (target != 1) return;
-    /* The dialog is a separate toplevel; ignore clicks that land on the
-     * main window while it is open. */
+    if (a->dialog.type == 5) {
+        double ox, oy;
+        default_dialog_origin(a, &ox, &oy);
+        dialog_click(a, a->pointer_x - ox, a->pointer_y - oy);
+        return;
+    }
+    /* Other dialogs are separate toplevels; ignore clicks that land on the
+     * main window while one is open. */
     if (a->dialog.type) return;
     if (button == BTN_RIGHT) {
         a->ctx_kind = CTX_BACKGROUND;
@@ -8809,7 +8816,8 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
         menu_scroll_by(a->pointer_menu, steps * 26);
         return;
     }
-    if (a->pointer_target == 3 && a->dialog.type == 5) {
+    if (a->dialog.type == 5 &&
+        (a->pointer_target == 1 || a->pointer_target == 3)) {
         dialog_choice_move(a, steps);
         return;
     }
@@ -11786,11 +11794,7 @@ static void state_load(App *a)
         char key[64], value[384];
         if (sscanf(line, " %63[^= \t] = %383[^\n]", key, value) != 2) continue;
         if (!strcmp(key, "default")) {
-            char *eq = strchr(value, '=');
-            if (eq && eq > value && eq[1]) {
-                *eq = '\0';
-                default_app_put(a, value, eq + 1);
-            }
+            /* Kept for compatibility only. Defaults now come from XDG. */
             continue;
         }
         if (!strcmp(key, "favorite")) {
@@ -11821,6 +11825,23 @@ static void state_save(App *a)
     snprintf(dir, sizeof dir, "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = '\0'; state_mkdir_p(dir); }
+
+    /* Preserve old default= lines verbatim so no data is destroyed when we
+     * rewrite the state file for unrelated settings.  They are no longer
+     * read: XDG mimeapps.list is now the only default-app source. */
+    char old_defaults[64][512];
+    int n_old_defaults = 0;
+    FILE *old = fopen(path, "r");
+    if (old) {
+        char line[512];
+        while (fgets(line, sizeof line, old) &&
+               n_old_defaults < (int)(sizeof old_defaults / sizeof old_defaults[0]))
+            if (!strncmp(line, "default=", 8))
+                snprintf(old_defaults[n_old_defaults++], sizeof old_defaults[0],
+                         "%s", line);
+        fclose(old);
+    }
+
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
                   0600);
     if (fd < 0) return;
@@ -11833,9 +11854,8 @@ static void state_save(App *a)
             a->show_hidden ? 1 : 0, a->smooth_scroll ? 1 : 0);
     for (int i = 0; i < a->n_favorites; i++)
         fprintf(f, "favorite=%s\n", a->favorites[i]);
-    for (int i = 0; i < a->n_defaults; i++)
-        fprintf(f, "default=%s=%s\n", a->defaults[i].mime,
-                a->defaults[i].id);
+    for (int i = 0; i < n_old_defaults; i++)
+        fputs(old_defaults[i], f);
     fclose(f);
 }
 
