@@ -101,6 +101,9 @@
  * recursive walk so a huge tree cannot lock the UI thread. */
 #define CARET_HALF_S      0.5
 #define SEARCH_ROW_H      56.0          /* two normal list rows */
+#define SEARCH_SCROLL_GUTTER 8.0         /* gap before the list-view scrollbar */
+#define SCROLLBAR_W       8.0
+#define SCROLLBAR_RIGHT_PAD 4.0
 #define SEARCH_MAX_RESULTS 4096
 #define SEARCH_MAX_VISITED 100000
 #define SEARCH_MAX_DEPTH  24
@@ -7133,6 +7136,34 @@ static double list_row_h(App *a)
     return a->search_active ? SEARCH_ROW_H : ROW_H;
 }
 
+/* List rows and search result cards stop short of the same scrollbar gutter.
+ * Highlights, separators and the selection lap share these rectangles, and
+ * scrollbar_geom() uses the same x position so nothing touches the thumb. */
+static double file_scrollbar_x(App *a)
+{
+    return a->WIN_W - SCROLLBAR_W - SCROLLBAR_RIGHT_PAD;
+}
+
+static void list_row_card(App *a, double x0, double y,
+                          double *rx, double *ry, double *rw, double *rh,
+                          double *rr)
+{
+    *rx = x0 + 7.0;
+    *ry = y + 1.0;
+    *rw = file_scrollbar_x(a) - SEARCH_SCROLL_GUTTER - *rx;
+    *rh = 26.0;
+    *rr = 6.0;
+}
+
+static void search_row_card(App *a, double x0, double y,
+                            double *rx, double *ry, double *rw, double *rh)
+{
+    *rx = x0 + 8.0;
+    *ry = y + 3.0;
+    *rw = file_scrollbar_x(a) - SEARCH_SCROLL_GUTTER - *rx;
+    *rh = list_row_h(a) - 6.0;
+}
+
 /* Highlight cards sit inside their grid cell so the gap between icons is
  * real background: left clicks and drops there act on the folder instead of
  * selecting or dragging an icon.  Drawing, hit-testing and rubber-band
@@ -7230,8 +7261,8 @@ static int scrollbar_geom(App *a, double *rx, double *ry, double *rw,
     if (v > (double)max) v = (double)max;
     v /= (double)max;
 
-    double w = 8.0;
-    double x = a->WIN_W - w - 4.0;
+    double w = SCROLLBAR_W;
+    double x = file_scrollbar_x(a);
     double y = top + 6.0;
     double thumb_h = track_h * (double)visible / (double)total;
     if (thumb_h < 28.0) thumb_h = 28.0;
@@ -7507,7 +7538,8 @@ static void draw_files(App *a, cairo_t *cr)
             text_draw(cr, "Type", 11, 600, C_DIM, 0.95,
                       x0 + 570.0, TOOLBAR_H + 7.0, ALIGN_LEFT, 0.5);
             text_draw(cr, "Size", 11, 600, C_DIM, 0.95,
-                      a->WIN_W - 18.0, TOOLBAR_H + 7.0, ALIGN_RIGHT, 0.5);
+                      file_scrollbar_x(a) - SEARCH_SCROLL_GUTTER - 2.0,
+                      TOOLBAR_H + 7.0, ALIGN_RIGHT, 0.5);
         }
     }
 
@@ -7619,13 +7651,13 @@ static void draw_files(App *a, cairo_t *cr)
             Entry *e = &a->ents[i];
             double y = list_y + (k - frac) * rh;
 
-            double sel_x = x0 + 7.0, sel_y = y + 1.0;
-            double sel_w = vw - 14.0, sel_h = 26.0, sel_r = 6.0;
+            double sel_x = 0.0, sel_y = 0.0, sel_w = 0.0, sel_h = 0.0;
+            double sel_r = 6.0;
             if (a->search_active) {
                 /* Result rows are rounded cards with room for two lines, so
                  * hover/selection targets are much larger than a normal row. */
-                double hx = x0 + 8.0, hy = y + 3.0;
-                double hw = vw - 20.0, hh = rh - 6.0;
+                double hx, hy, hw, hh;
+                search_row_card(a, x0, y, &hx, &hy, &hw, &hh);
                 sel_x = hx; sel_y = hy; sel_w = hw; sel_h = hh;
                 if (a->selected[i])
                     selected_box(cr, hx, hy, hw, hh);
@@ -7661,6 +7693,8 @@ static void draw_files(App *a, cairo_t *cr)
                 text_draw(cr, dir, 10.5, 400, C_FAINT, 0.85,
                           x0 + 60.0, y + 30.0, ALIGN_LEFT, 0.0);
             } else {
+                list_row_card(a, x0, y,
+                              &sel_x, &sel_y, &sel_w, &sel_h, &sel_r);
                 if (a->selected[i])
                     selected_box(cr, sel_x, sel_y, sel_w, sel_h);
                 else if (i == a->hover_row) {
@@ -7690,7 +7724,8 @@ static void draw_files(App *a, cairo_t *cr)
                     char sz[32];
                     entry_size_text(a, e, sz, sizeof sz);
                     text_draw(cr, sz, 11, 400, C_DIM, 0.85,
-                              a->WIN_W - 18.0, y + 8.0, ALIGN_RIGHT, 0.0);
+                              file_scrollbar_x(a) - SEARCH_SCROLL_GUTTER - 2.0,
+                              y + 8.0, ALIGN_RIGHT, 0.0);
                 }
             }
             if (a->selected[i] && post_sel_entry_pending(a, i))
