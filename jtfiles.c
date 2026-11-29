@@ -7133,6 +7133,19 @@ static double list_row_h(App *a)
     return a->search_active ? SEARCH_ROW_H : ROW_H;
 }
 
+/* Highlight cards sit inside their grid cell so the gap between icons is
+ * real background: left clicks and drops there act on the folder instead of
+ * selecting or dragging an icon.  Drawing, hit-testing and rubber-band
+ * selection all use this one rectangle. */
+static void icon_sel_rect(const IconGrid *g, double cell_x, double cell_y,
+                          double *rx, double *ry, double *rw, double *rh)
+{
+    *rx = cell_x + 12.0;
+    *ry = cell_y + 6.0;
+    *rw = g->tw - 24.0;
+    *rh = g->th - 16.0;
+}
+
 static void icon_grid(App *a, IconGrid *g)
 {
     double margin = a->view == VIEW_TILES ? 8.0 : 10.0;
@@ -7285,10 +7298,24 @@ static int icon_grid_hit(App *a, double x, double y, int *idx)
     icon_grid(a, &g);
     if (x < g.x0 || y < g.y0 || y >= a->WIN_H - STATUS_H) return 0;
     int col = (int)((x - g.x0) / g.tw);
-    int row = (int)((y - g.y0) / g.th);
-    if (col < 0 || col >= g.cols || row < 0) return 0;
-    int i = scroll_hit(a) + row * g.cols + col;
+    if (col < 0 || col >= g.cols) return 0;
+
+    /* Match the animated row offset used by paint, so the card under the
+     * pointer is the one actually drawn while scrolling. */
+    double sv = a->smooth_scroll ? a->scroll_v : (double)scroll_hit(a);
+    int max = icon_scroll_max(a, &g);
+    if (sv < 0.0) sv = 0.0;
+    if (sv > (double)max) sv = (double)max;
+    double srow = sv / (double)g.cols;
+    int row = (int)floor((y - g.y0) / g.th + srow + 1e-9);
+    if (row < 0) return 0;
+    int i = row * g.cols + col;
     if (i < 0 || i >= a->n_ents) return 0;
+
+    double rx, ry, rw, rh;
+    icon_sel_rect(&g, g.x0 + col * g.tw, g.y0 + (row - srow) * g.th,
+                  &rx, &ry, &rw, &rh);
+    if (x < rx || x >= rx + rw || y < ry || y >= ry + rh) return 0;
     if (idx) *idx = i;
     return 1;
 }
@@ -7344,10 +7371,10 @@ static void select_in_rect(App *a, double x0, double y0, double x1, double y1,
     for (int i = a->scroll; i < last; i++) {
         int rel = i - a->scroll;
         int row = rel / g.cols, col = rel % g.cols;
-        double cx = g.x0 + col * g.tw;
-        double cy = g.y0 + row * g.th;
-        if (cx + 4.0 > rx || cx + g.tw - 4.0 < lx ||
-            cy + 2.0 > by || cy + g.th - 4.0 < ty)
+        double cx, cy, cw, ch;
+        icon_sel_rect(&g, g.x0 + col * g.tw, g.y0 + row * g.th,
+                      &cx, &cy, &cw, &ch);
+        if (cx > rx || cx + cw < lx || cy > by || cy + ch < ty)
             continue;
         if (!a->selected[i]) {
             a->selected[i] = 1;
@@ -7523,19 +7550,19 @@ static void draw_files(App *a, cairo_t *cr)
             if (cell_y > a->WIN_H - STATUS_H || cell_y + g.th < list_y) continue;
             double cx = cell_x + g.tw / 2.0;
 
+            double sx, sy, sw, sh;
+            icon_sel_rect(&g, cell_x, cell_y, &sx, &sy, &sw, &sh);
             if (a->selected[i] || i == a->sel || i == a->hover_row) {
                 rgba(cr, C_ACCENT,
                      a->selected[i] ? 0.20 : (i == a->sel ? 0.10 : 0.05));
-                rounded_rect(cr, cell_x + 4.0, cell_y + 2.0,
-                             g.tw - 8.0, g.th - 6.0, 8.0);
+                rounded_rect(cr, sx, sy, sw, sh, 8.0);
                 cairo_fill(cr);
                 /* Keep the fill, but let the travelling segment stand in for
                  * the static border until the lap finishes. */
                 if (a->selected[i] && !post_sel_entry_pending(a, i)) {
                     rgba(cr, C_ACCENT_HI, 0.95);
                     cairo_set_line_width(cr, 1.2);
-                    rounded_rect(cr, cell_x + 4.0, cell_y + 2.0,
-                                 g.tw - 8.0, g.th - 6.0, 8.0);
+                    rounded_rect(cr, sx, sy, sw, sh, 8.0);
                     cairo_stroke(cr);
                 }
             }
@@ -7546,7 +7573,7 @@ static void draw_files(App *a, cairo_t *cr)
 
             char lines[2][NAME_MAX + 1];
             /* Same font and color as the list-layout item names. */
-            icon_label_lines(cr, e->name, 12, 400, g.tw - 18.0, lines);
+            icon_label_lines(cr, e->name, 12, 400, g.tw - 32.0, lines);
             double label_gap = a->view == VIEW_TILES ? 6.0 : 8.0;
             double label_y = cell_y + icon_top + icon_sz + label_gap;
             text_draw(cr, lines[0], 12, 400, C_FG, 1.0,
@@ -7555,8 +7582,7 @@ static void draw_files(App *a, cairo_t *cr)
                 text_draw(cr, lines[1], 12, 400, C_FG, 1.0,
                           cx, label_y + 14.0, ALIGN_CENTER, 0.0);
             if (a->selected[i] && post_sel_entry_pending(a, i))
-                draw_sel_lap(cr, cell_x + 4.0, cell_y + 2.0,
-                             g.tw - 8.0, g.th - 6.0, 8.0, lap_progress);
+                draw_sel_lap(cr, sx, sy, sw, sh, 8.0, lap_progress);
         }
 
         if (a->drag_select) {
