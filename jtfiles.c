@@ -4861,6 +4861,16 @@ static void do_rename(App *a, const char *path)
     dialog_open(a, 1, title, base_name(path), path);
 }
 
+/* Dialog content lives on its own toplevel surface. A key press or click that
+ * changes the text, caret, or choice must dirty that surface too; marking only
+ * App.dirty repaints the main window and leaves the dialog showing its old
+ * buffer, which looks like the panel ignored the input. */
+static void dialog_content_changed(App *a)
+{
+    a->dirty = 1;
+    a->dlg.dirty = 1;
+}
+
 static void dialog_commit(App *a)
 {
     Dialog *d = &a->dialog;
@@ -7965,8 +7975,10 @@ static void draw_dialog_content(App *a, cairo_t *cr, double x, double y)
     rounded_rect(cr, x + w - 22.0 - bw, by, bw, 32.0, 7.0);
     rgba(cr, d->type == 4 ? C_DANGER : C_ACCENT, 1.0);
     cairo_fill(cr);
+    /* The rename dialog keeps its OK label white on the accent fill; other
+     * accent buttons stay dark-on-accent. */
     text_draw(cr, ok, 12, 600,
-              d->type == 4 ? C_FG : C_ON_ACCENT, 1.0,
+              d->type == 4 || d->type == 1 ? C_FG : C_ON_ACCENT, 1.0,
               x + w - 22.0 - bw / 2.0, by + 8.0, ALIGN_CENTER, 0.0);
 }
 
@@ -8638,7 +8650,7 @@ static void dialog_choice_move(App *a, int delta)
                     d->nchoices - APP_CHOICE_ROWS : 0;
     if (d->first > max_first) d->first = max_first;
     if (d->first < 0) d->first = 0;
-    a->dirty = 1;
+    dialog_content_changed(a);
 }
 
 static void dialog_click(App *a, double x, double y)
@@ -8667,7 +8679,7 @@ static void dialog_click(App *a, double x, double y)
                 int idx = d->first + row;
                 if (idx >= 0 && idx < d->nchoices) {
                     d->selected = idx;
-                    a->dirty = 1;
+                    dialog_content_changed(a);
                 }
             }
         }
@@ -8676,7 +8688,7 @@ static void dialog_click(App *a, double x, double y)
     if (d->type != 3 && x >= 22.0 && x <= w - 22.0 &&
         y >= 84.0 && y <= 118.0) {
         d->cursor = (int)strlen(d->text);
-        a->dirty = 1;
+        dialog_content_changed(a);
     }
 }
 
@@ -9244,9 +9256,11 @@ static void keyboard_key_apply(App *a, xkb_keysym_t sym, uint32_t key,
             if (a->dialog.type == 3) dialog_clear(a);
             else dialog_commit(a);
             a->dirty = 1;
-        } else if (a->dialog.type != 3)
+        } else if (a->dialog.type != 3) {
             line_edit(a, a->dialog.text, sizeof a->dialog.text,
                       &a->dialog.cursor, sym, key);
+            dialog_content_changed(a);
+        }
         return;
     }
 
