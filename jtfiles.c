@@ -378,7 +378,7 @@ static void accent_apply(unsigned rgb)
 {
     accent_rgb = rgb;
     accent_hi_rgb = accent_mix(rgb, 0xFFFFFF, 0.16);
-    accent_lo_rgb = accent_mix(rgb, 0x000000, 0.14);
+    accent_lo_rgb = accent_mix(rgb, 0xFFFFFF, 0.14);
     on_accent_rgb = accent_ink(rgb);
 }
 
