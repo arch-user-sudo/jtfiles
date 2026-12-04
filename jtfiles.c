@@ -167,19 +167,30 @@ static void rgba(cairo_t *cr, unsigned hex, double a)
     cairo_set_source_rgba(cr, R_(hex), G_(hex), B_(hex), a);
 }
 
-static void rounded_rect(cairo_t *cr, double x, double y,
-                         double w, double h, double r)
+static void rounded_rect_path(cairo_t *cr, double x, double y,
+                              double w, double h, double r, int new_path)
 {
     double d = 2.0 * r;
     if (d > w) d = w;
     if (d > h) d = h;
     r = d / 2.0;
-    cairo_new_sub_path(cr);
+    if (new_path) {
+        cairo_new_path(cr);
+        cairo_move_to(cr, x + r, y);
+    } else {
+        cairo_new_sub_path(cr);
+    }
     cairo_arc(cr, x + w - r, y + r, r, -PI / 2.0, 0);
     cairo_arc(cr, x + w - r, y + h - r, r, 0, PI / 2.0);
     cairo_arc(cr, x + r, y + h - r, r, PI / 2.0, PI);
     cairo_arc(cr, x + r, y + r, r, PI, 3.0 * PI / 2.0);
     cairo_close_path(cr);
+}
+
+static void rounded_rect(cairo_t *cr, double x, double y,
+                         double w, double h, double r)
+{
+    rounded_rect_path(cr, x, y, w, h, r, 0);
 }
 
 /* ---- jtsettings-style soft background glows ------------------------ */
@@ -213,10 +224,8 @@ static cairo_surface_t *glow_make(int size, double inner_ratio,
     return s;
 }
 
-static void glow_ensure(void)
+static void glow_destroy(void)
 {
-    if (g_glow_accent == accent_rgb && g_ambient_glow && g_sidebar_glow)
-        return;
     if (g_ambient_glow) {
         cairo_surface_destroy(g_ambient_glow);
         g_ambient_glow = NULL;
@@ -225,6 +234,13 @@ static void glow_ensure(void)
         cairo_surface_destroy(g_sidebar_glow);
         g_sidebar_glow = NULL;
     }
+}
+
+static void glow_ensure(void)
+{
+    if (g_glow_accent == accent_rgb && g_ambient_glow && g_sidebar_glow)
+        return;
+    glow_destroy();
     g_ambient_glow = glow_make(JT_GLOW_SIZE, 30.0 / 520.0,
                                accent_rgb, 0.035, -1.0);
     g_sidebar_glow = glow_make(JT_GLOW_SIZE, 8.0 / 260.0,
@@ -282,7 +298,7 @@ static double mono_sec(void)
 
 /* ---- accent: identical derivation to jtspeedtest ------------------ */
 
-static int accent_hex_nibble(char c)
+static int hex_nibble(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -298,7 +314,7 @@ static int accent_parse(const char *s, unsigned *out)
     if (strlen(s) != 6) return 0;
     unsigned value = 0;
     for (int i = 0; i < 6; i++) {
-        int n = accent_hex_nibble(s[i]);
+        int n = hex_nibble(s[i]);
         if (n < 0) return 0;
         value = (value << 4) | (unsigned)n;
     }
@@ -426,23 +442,31 @@ static time_t accent_conf_mtime;
 /* Same boot flag jtgreeter reads; jtsettings writes it from Appearance. */
 #define RAINBOW_CONF_PATH "/etc/jt/rainbow.conf"
 
-static void accent_load_default(void)
+/* Read the first accent value from /etc/jt/accent.conf. */
+static int accent_read_conf(unsigned *rgb)
 {
-    struct stat st;
-    if (stat(ACCENT_CONF_PATH, &st) == 0) accent_conf_mtime = st.st_mtime;
     FILE *f = fopen(ACCENT_CONF_PATH, "r");
-    if (!f) return;
+    if (!f) return 0;
     char buf[64];
+    int found = 0;
     if (fgets(buf, sizeof buf, f)) {
         char *s = buf;
         while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
         char *e = s + strlen(s);
         while (e > s && (e[-1] == ' ' || e[-1] == '\t' ||
                          e[-1] == '\n' || e[-1] == '\r')) *--e = '\0';
-        unsigned rgb;
-        if (accent_parse(s, &rgb)) accent_set(rgb);
+        found = accent_parse(s, rgb);
     }
     fclose(f);
+    return found;
+}
+
+static void accent_load_default(void)
+{
+    struct stat st;
+    if (stat(ACCENT_CONF_PATH, &st) == 0) accent_conf_mtime = st.st_mtime;
+    unsigned rgb;
+    if (accent_read_conf(&rgb)) accent_set(rgb);
 }
 
 /* Start in the same rainbow state as jtgreeter and JTLab. The accent loaded
@@ -563,14 +587,23 @@ static PangoLayout *layout_make(cairo_t *cr, const char *text,
     return l;
 }
 
-static double text_width(cairo_t *cr, const char *text, double size,
-                         int weight, double spacing)
+static PangoLayout *text_measure(cairo_t *cr, const char *text, double size,
+                                 int weight, double spacing, double *width)
 {
-    if (!text || !*text) return 0.0;
+    if (!text || !*text) return NULL;
     PangoLayout *l = layout_make(cr, text, size, weight, spacing);
     PangoRectangle logical;
     pango_layout_get_pixel_extents(l, NULL, &logical);
-    double w = logical.width;
+    *width = logical.width;
+    return l;
+}
+
+static double text_width(cairo_t *cr, const char *text, double size,
+                         int weight, double spacing)
+{
+    double w = 0.0;
+    PangoLayout *l = text_measure(cr, text, size, weight, spacing, &w);
+    if (!l) return 0.0;
     g_object_unref(l);
     return w;
 }
@@ -579,11 +612,9 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
                         unsigned hex, double alpha, double x, double y,
                         int align, double spacing)
 {
-    if (!text || !*text) return 0.0;
-    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
-    PangoRectangle logical;
-    pango_layout_get_pixel_extents(l, NULL, &logical);
-    double w = logical.width;
+    double w = 0.0;
+    PangoLayout *l = text_measure(cr, text, size, weight, spacing, &w);
+    if (!l) return 0.0;
     if (align == ALIGN_CENTER) x -= w / 2.0;
     else if (align == ALIGN_RIGHT) x -= w;
     cairo_move_to(cr, x, y);
@@ -600,11 +631,9 @@ static double text_draw_outlined(cairo_t *cr, const char *text, double size,
                                  double x, double y, int align, double spacing,
                                  double outline)
 {
-    if (!text || !*text) return 0.0;
-    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
-    PangoRectangle logical;
-    pango_layout_get_pixel_extents(l, NULL, &logical);
-    double w = logical.width;
+    double w = 0.0;
+    PangoLayout *l = text_measure(cr, text, size, weight, spacing, &w);
+    if (!l) return 0.0;
     if (align == ALIGN_CENTER) x -= w / 2.0;
     else if (align == ALIGN_RIGHT) x -= w;
     cairo_save(cr);
@@ -747,6 +776,16 @@ static void icon_file_path(cairo_t *cr)
     cairo_close_path(cr);
 }
 
+/* The folded top-right corner shared by the small and large file icons. */
+static void icon_file_corner(cairo_t *cr)
+{
+    cairo_new_path(cr);
+    cairo_move_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
+    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP + 8.0);
+    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
+    cairo_close_path(cr);
+}
+
 static void icon_file_body(cairo_t *cr, const char *label)
 {
     icon_file_path(cr);
@@ -756,11 +795,7 @@ static void icon_file_body(cairo_t *cr, const char *label)
     cairo_set_line_width(cr, 1.4);
     cairo_stroke(cr);
 
-    cairo_new_path(cr);
-    cairo_move_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
-    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP + 8.0);
-    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
-    cairo_close_path(cr);
+    icon_file_corner(cr);
     rgba(cr, C_ACCENT_LO, 0.95);
     cairo_fill(cr);
 
@@ -774,10 +809,15 @@ static void icon_file_body(cairo_t *cr, const char *label)
                            2.8);
 }
 
-static void icon_file_label(const char *name, char *out, size_t cap)
+static void icon_file_type_label(const char *name, char *out, size_t cap,
+                                 int big)
 {
     *out = '\0';
     if (strstr(name, "pdf")) snprintf(out, cap, "PDF");
+    else if (big && strstr(name, "image")) snprintf(out, cap, "IMG");
+    else if (big && strstr(name, "video")) snprintf(out, cap, "VID");
+    else if (big && (strstr(name, "audio") || strstr(name, "sound")))
+        snprintf(out, cap, "AUD");
     else if (strstr(name, "archive") || strstr(name, "package"))
         snprintf(out, cap, "ZIP");
     else if (strstr(name, "executable") || strstr(name, "desktop"))
@@ -790,17 +830,27 @@ static void icon_file_label(const char *name, char *out, size_t cap)
     else snprintf(out, cap, "FILE");
 }
 
-static void icon_folder_body(cairo_t *cr)
+static void icon_file_label(const char *name, char *out, size_t cap)
 {
-    rounded_rect(cr, 5.0, 12.0, 18.0, 8.0, 2.5);
-    rgba(cr, C_ACCENT_HI, 0.95);
-    cairo_fill(cr);
+    icon_file_type_label(name, out, cap, 0);
+}
+
+static void icon_folder_pocket(cairo_t *cr)
+{
     rounded_rect(cr, 5.0, 17.0, 38.0, 25.0, 4.0);
     icon_accent_fill(cr, 5.0, 17.0, 38.0, 25.0);
     rounded_rect(cr, 5.6, 17.6, 36.8, 23.8, 3.6);
     rgba(cr, C_ACCENT_LO, 0.9);
     cairo_set_line_width(cr, 1.1);
     cairo_stroke(cr);
+}
+
+static void icon_folder_body(cairo_t *cr)
+{
+    rounded_rect(cr, 5.0, 12.0, 18.0, 8.0, 2.5);
+    rgba(cr, C_ACCENT_HI, 0.95);
+    cairo_fill(cr);
+    icon_folder_pocket(cr);
 }
 
 /* Folder shown while a drag hovers over it: the tab lifts into an open lid.
@@ -813,12 +863,7 @@ static void icon_folder_body_open(cairo_t *cr, double open)
     }
     if (open > 1.0) open = 1.0;
 
-    rounded_rect(cr, 5.0, 17.0, 38.0, 25.0, 4.0);
-    icon_accent_fill(cr, 5.0, 17.0, 38.0, 25.0);
-    rounded_rect(cr, 5.6, 17.6, 36.8, 23.8, 3.6);
-    rgba(cr, C_ACCENT_LO, 0.9);
-    cairo_set_line_width(cr, 1.1);
-    cairo_stroke(cr);
+    icon_folder_pocket(cr);
 
     /* Dark inner lip makes the open folder readable at small list sizes. */
     rounded_rect(cr, 7.0, 18.4, 34.0, 4.4, 2.2);
@@ -1113,7 +1158,9 @@ static int icon_toolbar_name(const char *n)
            !strcmp(n, "menu-symbolic");
 }
 
-static cairo_surface_t *icon_load(const char *name, int target)
+/* Create the transparent 48px-grid canvas shared by both icon sets. */
+static cairo_surface_t *icon_canvas_begin(const char *name, int target,
+                                          cairo_t **cr_out)
 {
     if (!name || !*name || target < 1) return NULL;
     cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
@@ -1129,19 +1176,68 @@ static cairo_surface_t *icon_load(const char *name, int target)
     cairo_scale(cr, (double)target / 48.0, (double)target / 48.0);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     icon_set_crisp(cr, target);
+    *cr_out = cr;
+    return sf;
+}
+
+/* Draw the glyphs shared by the small and large icon renderers.  Returns 0
+ * for kinds that each renderer handles differently (folders, files). */
+static int icon_draw_common(cairo_t *cr, int kind)
+{
+    switch (kind) {
+    case ICO_TRASH:
+        icon_trash_glyph(cr);
+        return 1;
+    case ICO_DRIVE:
+        icon_drive(cr);
+        return 1;
+    case ICO_DISC:
+        icon_disc(cr);
+        return 1;
+    case ICO_BACK:
+    case ICO_FORWARD:
+    case ICO_UP:
+        icon_chevron(cr, kind);
+        return 1;
+    case ICO_REFRESH:
+        icon_refresh(cr);
+        return 1;
+    case ICO_SEARCH:
+        icon_search(cr);
+        return 1;
+    case ICO_MENU:
+        icon_menu(cr);
+        return 1;
+    case ICO_LIST:
+        icon_view(cr, 0);
+        return 1;
+    case ICO_GRID:
+        icon_view(cr, 1);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static cairo_surface_t *icon_load(const char *name, int target)
+{
+    cairo_t *cr;
+    cairo_surface_t *sf = icon_canvas_begin(name, target, &cr);
+    if (!sf) return NULL;
 
     char label[16];
-    switch (icon_kind(name)) {
+    int kind = icon_kind(name);
+    switch (kind) {
     case ICO_FOLDER:
     case ICO_FOLDER_LINK:
     case ICO_HOME:
     case ICO_DESKTOP:
     case ICO_DOWNLOADS:
         icon_folder_body(cr);
-        if (icon_kind(name) == ICO_HOME) icon_home_glyph(cr);
-        else if (icon_kind(name) == ICO_DESKTOP) icon_desktop_glyph(cr);
-        else if (icon_kind(name) == ICO_DOWNLOADS) icon_downloads_glyph(cr);
-        else if (icon_kind(name) == ICO_FOLDER_LINK) icon_link_badge(cr);
+        if (kind == ICO_HOME) icon_home_glyph(cr);
+        else if (kind == ICO_DESKTOP) icon_desktop_glyph(cr);
+        else if (kind == ICO_DOWNLOADS) icon_downloads_glyph(cr);
+        else if (kind == ICO_FOLDER_LINK) icon_link_badge(cr);
         break;
     case ICO_TRASH:
         icon_trash_glyph(cr);
@@ -1181,35 +1277,11 @@ static cairo_surface_t *icon_load(const char *name, int target)
         text_draw(cr, "♪", 18, 700, C_ACCENT, 0.95,
                   24.0, 21.0, ALIGN_CENTER, 0.0);
         break;
-    case ICO_DRIVE:
-        icon_drive(cr);
-        break;
-    case ICO_DISC:
-        icon_disc(cr);
-        break;
-    case ICO_BACK:
-    case ICO_FORWARD:
-    case ICO_UP:
-        icon_chevron(cr, icon_kind(name));
-        break;
-    case ICO_REFRESH:
-        icon_refresh(cr);
-        break;
-    case ICO_SEARCH:
-        icon_search(cr);
-        break;
-    case ICO_MENU:
-        icon_menu(cr);
-        break;
-    case ICO_LIST:
-        icon_view(cr, 0);
-        break;
-    case ICO_GRID:
-        icon_view(cr, 1);
-        break;
     default:
-        icon_file_label(name, label, sizeof label);
-        icon_file_body(cr, label);
+        if (!icon_draw_common(cr, kind)) {
+            icon_file_label(name, label, sizeof label);
+            icon_file_body(cr, label);
+        }
         break;
     }
 
@@ -1339,11 +1411,7 @@ static void big_icon_file(cairo_t *cr, const char *label)
     cairo_set_line_width(cr, 1.6);
     cairo_stroke(cr);
 
-    cairo_new_path(cr);
-    cairo_move_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
-    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP + 8.0);
-    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
-    cairo_close_path(cr);
+    icon_file_corner(cr);
     rgba(cr, C_ACCENT, 0.92);
     cairo_fill(cr);
 
@@ -1359,40 +1427,14 @@ static void big_icon_file(cairo_t *cr, const char *label)
 
 static void big_icon_file_label(const char *name, char *out, size_t cap)
 {
-    *out = '\0';
-    if (strstr(name, "pdf")) snprintf(out, cap, "PDF");
-    else if (strstr(name, "image")) snprintf(out, cap, "IMG");
-    else if (strstr(name, "video")) snprintf(out, cap, "VID");
-    else if (strstr(name, "audio") || strstr(name, "sound"))
-        snprintf(out, cap, "AUD");
-    else if (strstr(name, "archive") || strstr(name, "package"))
-        snprintf(out, cap, "ZIP");
-    else if (strstr(name, "executable") || strstr(name, "desktop"))
-        snprintf(out, cap, "RUN");
-    else if (strstr(name, "script") || strstr(name, "code") ||
-             strstr(name, "src") || strstr(name, "chdr"))
-        snprintf(out, cap, "</>");
-    else if (strstr(name, "html")) snprintf(out, cap, "HTM");
-    else if (strstr(name, "text")) snprintf(out, cap, "TXT");
-    else snprintf(out, cap, "FILE");
+    icon_file_type_label(name, out, cap, 1);
 }
 
 static cairo_surface_t *icon_load_big(const char *name, int target)
 {
-    if (!name || !*name || target < 1) return NULL;
-    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-                                                     target, target);
-    if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(sf);
-        return NULL;
-    }
-    cairo_t *cr = cairo_create(sf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, (double)target / 48.0, (double)target / 48.0);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    icon_set_crisp(cr, target);
+    cairo_t *cr;
+    cairo_surface_t *sf = icon_canvas_begin(name, target, &cr);
+    if (!sf) return NULL;
 
     int kind = icon_kind(name);
     char label[16];
@@ -1405,38 +1447,11 @@ static cairo_surface_t *icon_load_big(const char *name, int target)
         big_icon_folder(cr);
         big_icon_glyph(cr, kind);
         break;
-    case ICO_TRASH:
-        icon_trash_glyph(cr);
-        break;
-    case ICO_DRIVE:
-        icon_drive(cr);
-        break;
-    case ICO_DISC:
-        icon_disc(cr);
-        break;
-    case ICO_BACK:
-    case ICO_FORWARD:
-    case ICO_UP:
-        icon_chevron(cr, kind);
-        break;
-    case ICO_REFRESH:
-        icon_refresh(cr);
-        break;
-    case ICO_SEARCH:
-        icon_search(cr);
-        break;
-    case ICO_MENU:
-        icon_menu(cr);
-        break;
-    case ICO_LIST:
-        icon_view(cr, 0);
-        break;
-    case ICO_GRID:
-        icon_view(cr, 1);
-        break;
     default:
-        big_icon_file_label(name, label, sizeof label);
-        big_icon_file(cr, label);
+        if (!icon_draw_common(cr, kind)) {
+            big_icon_file_label(name, label, sizeof label);
+            big_icon_file(cr, label);
+        }
         break;
     }
 
@@ -2412,10 +2427,15 @@ static int post_sel_entry_pending(const App *a, int idx)
     return 0;
 }
 
+static double lap_elapsed_ms(double start)
+{
+    if (start <= 0.0) return SEL_LAP_MS;
+    return (mono_sec() - start) * 1000.0;
+}
+
 static double post_sel_elapsed_ms(const App *a)
 {
-    if (!a || a->post_sel_anim_start <= 0.0) return SEL_LAP_MS;
-    return (mono_sec() - a->post_sel_anim_start) * 1000.0;
+    return a ? lap_elapsed_ms(a->post_sel_anim_start) : SEL_LAP_MS;
 }
 
 static int post_sel_anim_active(const App *a)
@@ -3165,10 +3185,16 @@ static int search_entry_cmp(const void *va, const void *vb)
     return entry_cmp_fields(va, vb, &search_sort_ctx);
 }
 
+static void wake_pipe_drain(int fd)
+{
+    if (fd < 0) return;
+    unsigned char buf[128];
+    while (read(fd, buf, sizeof buf) > 0) {}
+}
+
 static void search_wake_drain(void)
 {
-    unsigned char buf[128];
-    while (search_wake[0] >= 0 && read(search_wake[0], buf, sizeof buf) > 0) {}
+    wake_pipe_drain(search_wake[0]);
 }
 
 /* Move a finished scan into the App. Only ever called on the UI thread. */
@@ -3590,24 +3616,26 @@ static void search_accept_path(App *a, const char *path)
  * No lsblk parsing and no process spawn. UDisksClient gives us stable object
  * paths, D-Bus change signals and async mount/unmount/eject calls; the
  * privileged work still happens in udisksd behind polkit. */
-static void drives_changed_cb(GDBusObjectManager *manager,
-                              GDBusObject *object, gpointer user_data)
+static void drives_mark_dirty(gpointer user_data)
 {
-    (void)manager; (void)object;
     App *a = user_data;
     if (!a) return;
     a->drives_dirty = 1;
     a->dirty = 1;
 }
 
+static void drives_changed_cb(GDBusObjectManager *manager,
+                              GDBusObject *object, gpointer user_data)
+{
+    (void)manager; (void)object;
+    drives_mark_dirty(user_data);
+}
+
 static void drives_iface_cb(GDBusObjectManager *manager, GDBusObject *object,
                             GDBusInterface *interface, gpointer user_data)
 {
     (void)manager; (void)object; (void)interface;
-    App *a = user_data;
-    if (!a) return;
-    a->drives_dirty = 1;
-    a->dirty = 1;
+    drives_mark_dirty(user_data);
 }
 
 static void drives_props_changed_cb(GDBusObjectManagerClient *manager,
@@ -3619,10 +3647,7 @@ static void drives_props_changed_cb(GDBusObjectManagerClient *manager,
 {
     (void)manager; (void)object_proxy; (void)interface_proxy;
     (void)changed_properties; (void)invalidated_properties;
-    App *a = user_data;
-    if (!a) return;
-    a->drives_dirty = 1;
-    a->dirty = 1;
+    drives_mark_dirty(user_data);
 }
 
 static void udisks_init(App *a)
@@ -4638,6 +4663,28 @@ static void path_dirname(const char *path, char *out, size_t n)
     }
 }
 
+/* Fork the re-exec'd transfer child and wire the command/progress pipes. */
+static pid_t xfer_spawn_child(int p[2], int q[2], const char *child_arg)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        close(q[1]);
+        if (dup2(q[0], STDIN_FILENO) < 0) _exit(127);
+        if (q[0] != STDIN_FILENO) close(q[0]);
+        /* Progress must go to the pipe the parent polls, not to the
+         * inherited stdout. Without this the window never sees T/N/B/P. */
+        if (dup2(p[1], STDOUT_FILENO) < 0) _exit(127);
+        if (p[1] != STDOUT_FILENO) close(p[1]);
+        char *av[] = { (char *)"/proc/self/exe", (char *)child_arg, NULL };
+        execv(av[0], av);
+        _exit(127);
+    }
+    close(p[1]);
+    close(q[0]);
+    return pid;
+}
+
 static void do_paste(App *a, const char *dest_dir)
 {
     if (a->n_clip <= 0) { status_set(a, "Clipboard is empty"); return; }
@@ -4690,22 +4737,7 @@ static void do_paste(App *a, const char *dest_dir)
     path_dirname(srcs[0], src_dir, sizeof src_dir);
     path_dirname(dsts[0], dst_dir, sizeof dst_dir);
     post_xfer_arm(a, dst_dir, dsts, n);
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(p[0]);
-        close(q[1]);
-        if (dup2(q[0], STDIN_FILENO) < 0) _exit(127);
-        if (q[0] != STDIN_FILENO) close(q[0]);
-        /* Progress must go to the pipe the parent polls, not to the
-         * inherited stdout. Without this the window never sees T/N/B/P. */
-        if (dup2(p[1], STDOUT_FILENO) < 0) _exit(127);
-        if (p[1] != STDOUT_FILENO) close(p[1]);
-        char *av[] = { (char *)"/proc/self/exe", (char *)"--xfer-child", NULL };
-        execv(av[0], av);
-        _exit(127);
-    }
-    close(p[1]);
-    close(q[0]);
+    pid_t pid = xfer_spawn_child(p, q, "--xfer-child");
     if (pid < 0) {
         post_xfer_disarm(a);
         close(q[1]);
@@ -4778,22 +4810,7 @@ static void fs_op_start(App *a, int op, char (*paths)[PATH_MAX], int n)
     int flags = fcntl(p[0], F_GETFL, 0);
     if (flags >= 0) fcntl(p[0], F_SETFL, flags | O_NONBLOCK);
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(p[0]);
-        close(q[1]);
-        if (dup2(q[0], STDIN_FILENO) < 0) _exit(127);
-        if (q[0] != STDIN_FILENO) close(q[0]);
-        /* Progress must go to the pipe the parent polls, not to the
-         * inherited stdout. Without this the window never sees T/N/B/P. */
-        if (dup2(p[1], STDOUT_FILENO) < 0) _exit(127);
-        if (p[1] != STDOUT_FILENO) close(p[1]);
-        char *av[] = { (char *)"/proc/self/exe", (char *)"--fs-child", NULL };
-        execv(av[0], av);
-        _exit(127);
-    }
-    close(p[1]);
-    close(q[0]);
+    pid_t pid = xfer_spawn_child(p, q, "--fs-child");
     if (pid < 0) {
         close(q[1]);
         close(p[0]);
@@ -4846,7 +4863,7 @@ static void dialog_clear(App *a)
     a->dirty = 1;
 }
 
-static void do_delete(App *a)
+static void fs_op_selected(App *a, int op)
 {
     int idx[512];
     int n = selected_indices(a, idx, 512);
@@ -4856,22 +4873,18 @@ static void do_delete(App *a)
     if (!paths) { status_set(a, "Not enough memory"); return; }
     for (int i = 0; i < n; i++)
         snprintf(paths[i], PATH_MAX, "%s", a->ents[idx[i]].path);
-    fs_op_start(a, XOP_TRASH, paths, n);
+    fs_op_start(a, op, paths, n);
     free(paths);
+}
+
+static void do_delete(App *a)
+{
+    fs_op_selected(a, XOP_TRASH);
 }
 
 static void do_restore(App *a)
 {
-    int idx[512];
-    int n = selected_indices(a, idx, 512);
-    if (n == 0) return;
-    if (n > 64) n = 64;
-    char (*paths)[PATH_MAX] = calloc((size_t)n, sizeof *paths);
-    if (!paths) { status_set(a, "Not enough memory"); return; }
-    for (int i = 0; i < n; i++)
-        snprintf(paths[i], PATH_MAX, "%s", a->ents[idx[i]].path);
-    fs_op_start(a, XOP_RESTORE, paths, n);
-    free(paths);
+    fs_op_selected(a, XOP_RESTORE);
 }
 
 static void do_delete_permanent(App *a)
@@ -5790,15 +5803,12 @@ static void menu_build_sub(App *a, Menu *parent, int idx, uint32_t serial)
     if (child) parent->items[idx].sub = child;
 }
 
+static void menu_clear_children(Menu *m);
+
 static void menu_close_rec(Menu *m)
 {
     if (!m) return;
-    for (int i = 0; i < m->n; i++) {
-        if (m->items[i].sub) {
-            menu_close_rec(m->items[i].sub);
-            m->items[i].sub = NULL;
-        }
-    }
+    menu_clear_children(m);
     menu_close(m);
 }
 
@@ -6497,8 +6507,8 @@ static int worker_submit(ThumbReq *r)
     return 1;
 }
 
-static int thumb_submit(const char *path, time_t mtime, off_t size,
-                        int px, unsigned gen)
+static int worker_submit_make(const char *path, time_t mtime, off_t size,
+                              int px, unsigned gen, int kind)
 {
     ThumbReq *r = calloc(1, sizeof *r);
     if (!r) return 0;
@@ -6507,18 +6517,19 @@ static int thumb_submit(const char *path, time_t mtime, off_t size,
     r->size = size;
     r->px = px;
     r->gen = gen;
-    r->kind = 0;
+    r->kind = kind;
     return worker_submit(r);
+}
+
+static int thumb_submit(const char *path, time_t mtime, off_t size,
+                        int px, unsigned gen)
+{
+    return worker_submit_make(path, mtime, size, px, gen, 0);
 }
 
 static int worker_submit_count(const char *path, time_t mtime)
 {
-    ThumbReq *r = calloc(1, sizeof *r);
-    if (!r) return 0;
-    snprintf(r->path, sizeof r->path, "%s", path);
-    r->mtime = mtime;
-    r->kind = 1;
-    return worker_submit(r);
+    return worker_submit_make(path, mtime, 0, 0, 0, 1);
 }
 
 static void *thumb_worker(void *unused)
@@ -6635,8 +6646,7 @@ static void thumb_stop_worker(void)
 
 static void thumb_wake_drain(void)
 {
-    unsigned char buf[128];
-    while (read(thumb_wake[0], buf, sizeof buf) > 0) {}
+    wake_pipe_drain(thumb_wake[0]);
 }
 
 /* Failed previews are retried with exponential backoff (in paint frames, so
@@ -7507,24 +7517,13 @@ static void select_in_rect(App *a, double x0, double y0, double x1, double y1,
 static void lap_rounded_rect(cairo_t *cr, double x, double y,
                              double w, double h, double r)
 {
-    double d = 2.0 * r;
-    if (d > w) d = w;
-    if (d > h) d = h;
-    r = d / 2.0;
-    cairo_new_path(cr);
-    cairo_move_to(cr, x + r, y);
-    cairo_arc(cr, x + w - r, y + r, r, -PI / 2.0, 0);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0, PI / 2.0);
-    cairo_arc(cr, x + r, y + h - r, r, PI / 2.0, PI);
-    cairo_arc(cr, x + r, y + r, r, PI, 3.0 * PI / 2.0);
-    cairo_close_path(cr);
+    rounded_rect_path(cr, x, y, w, h, r, 1);
 }
 
 /* Menu popups use the same timing for a lap around their own border. */
 static double menu_popup_elapsed_ms(const Menu *m)
 {
-    if (!m || m->popup_anim_start <= 0.0) return SEL_LAP_MS;
-    return (mono_sec() - m->popup_anim_start) * 1000.0;
+    return m ? lap_elapsed_ms(m->popup_anim_start) : SEL_LAP_MS;
 }
 
 static int menu_popup_anim_active(const Menu *m)
@@ -7533,9 +7532,20 @@ static int menu_popup_anim_active(const Menu *m)
            m->popup_anim_active && menu_popup_elapsed_ms(m) < SEL_LAP_MS;
 }
 
-static void menu_tree_tick(Menu *m, double now)
+typedef int (*MenuWalkFn)(Menu *m, void *ctx);
+
+static int menu_tree_walk(Menu *m, MenuWalkFn fn, void *ctx)
 {
-    if (!m) return;
+    if (!m) return 0;
+    if (fn(m, ctx)) return 1;
+    for (int i = 0; i < m->n; i++)
+        if (menu_tree_walk(m->items[i].sub, fn, ctx)) return 1;
+    return 0;
+}
+
+static int menu_tick_node(Menu *m, void *ctx)
+{
+    double now = *(double *)ctx;
     if (m->popup_anim_active && m->popup_anim_start > 0.0) {
         if ((now - m->popup_anim_start) * 1000.0 >= SEL_LAP_MS) {
             m->popup_anim_active = 0;
@@ -7545,16 +7555,23 @@ static void menu_tree_tick(Menu *m, double now)
          * clean static border after it finishes. */
         m->dirty = 1;
     }
-    for (int i = 0; i < m->n; i++) menu_tree_tick(m->items[i].sub, now);
+    return 0;
+}
+
+static void menu_tree_tick(Menu *m, double now)
+{
+    menu_tree_walk(m, menu_tick_node, &now);
+}
+
+static int menu_anim_node(Menu *m, void *ctx)
+{
+    (void)ctx;
+    return menu_popup_anim_active(m);
 }
 
 static int menu_tree_anim_active(const Menu *m)
 {
-    if (!m) return 0;
-    if (menu_popup_anim_active(m)) return 1;
-    for (int i = 0; i < m->n; i++)
-        if (menu_tree_anim_active(m->items[i].sub)) return 1;
-    return 0;
+    return menu_tree_walk((Menu *)m, menu_anim_node, NULL);
 }
 
 /* One accent segment runs clockwise from bottom center all the way around
@@ -8059,20 +8076,35 @@ static void draw_dialog_content(App *a, cairo_t *cr, double x, double y)
               x + w - 22.0 - bw / 2.0, by + 8.0, ALIGN_CENTER, 0.0);
 }
 
-static void menu_paint(App *a, Menu *m, ShmBuf *b)
+/* Prepare a Cairo context on a shared-memory window buffer.  */
+
+static cairo_t *shm_surface_begin(ShmBuf *b, int w, int h, double scale,
+                                  int transparent, unsigned fill,
+                                  cairo_surface_t **surf_out)
 {
     cairo_surface_t *surf = cairo_image_surface_create_for_data(
-        b->data, CAIRO_FORMAT_ARGB32, b->width, b->height, b->width * 4);
+        b->data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
     if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surf);
-        return;
+        return NULL;
     }
     cairo_t *cr = cairo_create(surf);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    if (transparent) cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    else rgba(cr, fill, 1.0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, a->scale, a->scale);
+    cairo_scale(cr, scale, scale);
+    *surf_out = surf;
+    return cr;
+}
+
+static void menu_paint(App *a, Menu *m, ShmBuf *b)
+{
+    cairo_surface_t *surf;
+    cairo_t *cr = shm_surface_begin(b, b->width, b->height, a->scale,
+                                    1, 0, &surf);
+    if (!cr) return;
 
     double popup_ms = menu_popup_elapsed_ms(m);
     int popup_lap = menu_popup_anim_active(m);
@@ -8289,12 +8321,17 @@ static ShmBuf *next_buffer(App *a, ShmBuf *bufs, int count, int w, int h)
     return NULL;
 }
 
+static void frame_done_common(struct wl_callback *cb, struct wl_callback **slot)
+{
+    if (*slot == cb) *slot = NULL;
+    wl_callback_destroy(cb);
+}
+
 static void frame_done_app(void *data, struct wl_callback *cb, uint32_t time)
 {
     (void)time;
     App *a = data;
-    if (a->frame_cb == cb) a->frame_cb = NULL;
-    wl_callback_destroy(cb);
+    frame_done_common(cb, &a->frame_cb);
     /* The callback's only job is to wake the event loop at presentation time.
      * Animation stepping happens in the main loop before the next paint;
      * ticking here made every input change paint one stale frame first. */
@@ -8308,28 +8345,33 @@ static void frame_done_menu(void *data, struct wl_callback *cb, uint32_t time)
 {
     (void)time;
     Menu *m = data;
-    if (m->frame_cb == cb) m->frame_cb = NULL;
-    wl_callback_destroy(cb);
+    frame_done_common(cb, &m->frame_cb);
 }
 
 static const struct wl_callback_listener frame_listener_menu = {
     .done = frame_done_menu,
 };
 
+static void request_frame_common(struct wl_surface *surface,
+                                 struct wl_callback **slot,
+                                 const struct wl_callback_listener *listener,
+                                 void *data)
+{
+    if (!surface || *slot) return;
+    struct wl_callback *cb = wl_surface_frame(surface);
+    if (!cb) return;
+    *slot = cb;
+    wl_callback_add_listener(cb, listener, data);
+}
+
 static void request_frame_app(App *a)
 {
-    if (!a->surface || a->frame_cb) return;
-    a->frame_cb = wl_surface_frame(a->surface);
-    if (!a->frame_cb) return;
-    wl_callback_add_listener(a->frame_cb, &frame_listener_app, a);
+    request_frame_common(a->surface, &a->frame_cb, &frame_listener_app, a);
 }
 
 static void request_frame_menu(Menu *m)
 {
-    if (!m->surface || m->frame_cb) return;
-    m->frame_cb = wl_surface_frame(m->surface);
-    if (!m->frame_cb) return;
-    wl_callback_add_listener(m->frame_cb, &frame_listener_menu, m);
+    request_frame_common(m->surface, &m->frame_cb, &frame_listener_menu, m);
 }
 
 static int app_draw(App *a)
@@ -8427,13 +8469,17 @@ static void icon_cache_clear(App *a)
     a->icon_clock = 0;
 }
 
+static int menu_dirty_node(Menu *m, void *ctx)
+{
+    (void)ctx;
+    m->dirty = 1;
+    return 0;
+}
+
 /* Mark an open menu tree for repaint so its accent-colored rows refresh. */
 static void menu_mark_dirty(Menu *m)
 {
-    if (!m) return;
-    m->dirty = 1;
-    for (int i = 0; i < m->n; i++)
-        menu_mark_dirty(m->items[i].sub);
+    menu_tree_walk(m, menu_dirty_node, NULL);
 }
 
 /* Invalidate everything that caches the accent colour. Used by explicit
@@ -8471,19 +8517,8 @@ static void accent_conf_poll(App *a)
      * new colour, so "rainbow off" still restores the original base. */
     if (rainbow_mode) return;
 
-    FILE *f = fopen(ACCENT_CONF_PATH, "r");
-    if (!f) return;
-    char buf[64];
-    if (fgets(buf, sizeof buf, f)) {
-        char *s = buf;
-        while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-        char *e = s + strlen(s);
-        while (e > s && (e[-1] == ' ' || e[-1] == '\t' ||
-                         e[-1] == '\n' || e[-1] == '\r')) *--e = '\0';
-        unsigned rgb;
-        if (accent_parse(s, &rgb)) accent_propagate(a, rgb);
-    }
-    fclose(f);
+    unsigned rgb;
+    if (accent_read_conf(&rgb)) accent_propagate(a, rgb);
 }
 
 static void recalc_scale(App *a)
@@ -9680,8 +9715,7 @@ static void frame_done_xfer(void *data, struct wl_callback *cb, uint32_t time)
 {
     (void)time;
     Transfer *x = data;
-    if (x->frame_cb == cb) x->frame_cb = NULL;
-    wl_callback_destroy(cb);
+    frame_done_common(cb, &x->frame_cb);
 }
 
 static const struct wl_callback_listener frame_listener_xfer = {
@@ -9690,19 +9724,22 @@ static const struct wl_callback_listener frame_listener_xfer = {
 
 static void request_frame_xfer(Transfer *x)
 {
-    if (!x->surface || x->frame_cb) return;
-    x->frame_cb = wl_surface_frame(x->surface);
-    if (!x->frame_cb) return;
-    wl_callback_add_listener(x->frame_cb, &frame_listener_xfer, x);
+    request_frame_common(x->surface, &x->frame_cb, &frame_listener_xfer, x);
+}
+
+static void surface_configure_common(struct xdg_surface *xs, uint32_t serial,
+                                     int *configured, int *dirty)
+{
+    xdg_surface_ack_configure(xs, serial);
+    *configured = 1;
+    *dirty = 1;
 }
 
 static void xfer_surface_configure(void *data, struct xdg_surface *xs,
                                    uint32_t serial)
 {
     Transfer *x = data;
-    xdg_surface_ack_configure(xs, serial);
-    x->configured = 1;
-    x->dirty = 1;
+    surface_configure_common(xs, serial, &x->configured, &x->dirty);
 }
 
 static const struct xdg_surface_listener xfer_surface_listener = {
@@ -9738,15 +9775,8 @@ static const struct xdg_toplevel_listener xfer_toplevel_listener = {
     .close = xfer_toplevel_close,
 };
 
-static void xfer_deco_configure(void *data,
-                                struct zxdg_toplevel_decoration_v1 *dec,
-                                uint32_t mode)
-{
-    (void)data; (void)dec; (void)mode;
-}
-
 static const struct zxdg_toplevel_decoration_v1_listener xfer_deco_listener = {
-    .configure = xfer_deco_configure,
+    .configure = deco_configure,
 };
 
 /* ------------------------------------------------------------------ */
@@ -9757,8 +9787,7 @@ static void frame_done_dialog(void *data, struct wl_callback *cb, uint32_t time)
 {
     (void)time;
     DialogWin *d = data;
-    if (d->frame_cb == cb) d->frame_cb = NULL;
-    wl_callback_destroy(cb);
+    frame_done_common(cb, &d->frame_cb);
 }
 
 static const struct wl_callback_listener frame_listener_dialog = {
@@ -9767,19 +9796,14 @@ static const struct wl_callback_listener frame_listener_dialog = {
 
 static void request_frame_dialog(DialogWin *d)
 {
-    if (!d->surface || d->frame_cb) return;
-    d->frame_cb = wl_surface_frame(d->surface);
-    if (d->frame_cb)
-        wl_callback_add_listener(d->frame_cb, &frame_listener_dialog, d);
+    request_frame_common(d->surface, &d->frame_cb, &frame_listener_dialog, d);
 }
 
 static void dialog_surface_configure(void *data, struct xdg_surface *xs,
                                      uint32_t serial)
 {
     DialogWin *d = data;
-    xdg_surface_ack_configure(xs, serial);
-    d->configured = 1;
-    d->dirty = 1;
+    surface_configure_common(xs, serial, &d->configured, &d->dirty);
 }
 
 static const struct xdg_surface_listener dialog_surface_listener = {
@@ -9871,22 +9895,33 @@ static void dialog_window_open(App *a)
     d->dirty = 1;
 }
 
+static void window_close_common(struct wl_surface **surface,
+                                struct xdg_surface **xdg_surface,
+                                struct xdg_toplevel **toplevel,
+                                struct zxdg_toplevel_decoration_v1 **decoration,
+                                struct wl_callback **frame_cb,
+                                ShmBuf bufs[2], int *configured)
+{
+    if (*frame_cb) { wl_callback_destroy(*frame_cb); *frame_cb = NULL; }
+    for (int i = 0; i < 2; i++) shm_buffer_destroy(&bufs[i]);
+    if (*decoration) {
+        zxdg_toplevel_decoration_v1_destroy(*decoration);
+        *decoration = NULL;
+    }
+    if (*toplevel) { xdg_toplevel_destroy(*toplevel); *toplevel = NULL; }
+    if (*xdg_surface) {
+        xdg_surface_destroy(*xdg_surface);
+        *xdg_surface = NULL;
+    }
+    if (*surface) { wl_surface_destroy(*surface); *surface = NULL; }
+    *configured = 0;
+}
+
 static void dialog_window_close(App *a)
 {
     DialogWin *d = &a->dlg;
-    if (d->frame_cb) { wl_callback_destroy(d->frame_cb); d->frame_cb = NULL; }
-    for (int i = 0; i < 2; i++) shm_buffer_destroy(&d->bufs[i]);
-    if (d->decoration) {
-        zxdg_toplevel_decoration_v1_destroy(d->decoration);
-        d->decoration = NULL;
-    }
-    if (d->toplevel) { xdg_toplevel_destroy(d->toplevel); d->toplevel = NULL; }
-    if (d->xdg_surface) {
-        xdg_surface_destroy(d->xdg_surface);
-        d->xdg_surface = NULL;
-    }
-    if (d->surface) { wl_surface_destroy(d->surface); d->surface = NULL; }
-    d->configured = 0;
+    window_close_common(&d->surface, &d->xdg_surface, &d->toplevel,
+                        &d->decoration, &d->frame_cb, d->bufs, &d->configured);
     d->dirty = 0;
 }
 
@@ -9901,18 +9936,10 @@ static void dialog_window_draw(App *a)
     ShmBuf *b = next_buffer(a, d->bufs, 2, w, h);
     if (!b) return;
 
-    cairo_surface_t *surf = cairo_image_surface_create_for_data(
-        b->data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return;
-    }
-    cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    rgba(cr, C_BG, 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, (double)a->scale, (double)a->scale);
+    cairo_surface_t *surf;
+    cairo_t *cr = shm_surface_begin(b, w, h, (double)a->scale, 0, C_BG,
+                                    &surf);
+    if (!cr) return;
     draw_dialog_content(a, cr, 0, 0);
 
     cairo_destroy(cr);
@@ -9992,19 +10019,8 @@ static void xfer_window_close(App *a)
 {
     Transfer *x = &a->xfer;
     x->show_pending = 0;
-    if (x->frame_cb) { wl_callback_destroy(x->frame_cb); x->frame_cb = NULL; }
-    for (int i = 0; i < 2; i++) shm_buffer_destroy(&x->bufs[i]);
-    if (x->decoration) {
-        zxdg_toplevel_decoration_v1_destroy(x->decoration);
-        x->decoration = NULL;
-    }
-    if (x->toplevel) { xdg_toplevel_destroy(x->toplevel); x->toplevel = NULL; }
-    if (x->xdg_surface) {
-        xdg_surface_destroy(x->xdg_surface);
-        x->xdg_surface = NULL;
-    }
-    if (x->surface) { wl_surface_destroy(x->surface); x->surface = NULL; }
-    x->configured = 0;
+    window_close_common(&x->surface, &x->xdg_surface, &x->toplevel,
+                        &x->decoration, &x->frame_cb, x->bufs, &x->configured);
 }
 
 static void xfer_draw(App *a)
@@ -10019,18 +10035,10 @@ static void xfer_draw(App *a)
     ShmBuf *b = next_buffer(a, x->bufs, 2, w, h);
     if (!b) return;
 
-    cairo_surface_t *surf = cairo_image_surface_create_for_data(
-        b->data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return;
-    }
-    cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    rgba(cr, C_BG, 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, (double)a->scale, (double)a->scale);
+    cairo_surface_t *surf;
+    cairo_t *cr = shm_surface_begin(b, w, h, (double)a->scale, 0, C_BG,
+                                    &surf);
+    if (!cr) return;
 
     cairo_pattern_t *bg = cairo_pattern_create_linear(0, 0, 0, (double)x->h);
     cairo_pattern_add_color_stop_rgba(bg, 0, R_(C_BG_TOP), G_(C_BG_TOP),
@@ -10376,24 +10384,26 @@ static const struct wl_output_listener output_listener = {
     .done = output_done, .scale = output_scale,
 };
 
+static void surface_set_output_entered(App *a, struct wl_output *output,
+                                       int entered)
+{
+    for (int i = 0; i < MAX_OUTPUTS; i++)
+        if (a->outputs[i].output == output) a->outputs[i].entered = entered;
+    recalc_scale(a);
+}
+
 static void surface_enter(void *data, struct wl_surface *surface,
                           struct wl_output *output)
 {
     (void)surface;
-    App *a = data;
-    for (int i = 0; i < MAX_OUTPUTS; i++)
-        if (a->outputs[i].output == output) a->outputs[i].entered = 1;
-    recalc_scale(a);
+    surface_set_output_entered(data, output, 1);
 }
 
 static void surface_leave(void *data, struct wl_surface *surface,
                           struct wl_output *output)
 {
     (void)surface;
-    App *a = data;
-    for (int i = 0; i < MAX_OUTPUTS; i++)
-        if (a->outputs[i].output == output) a->outputs[i].entered = 0;
-    recalc_scale(a);
+    surface_set_output_entered(data, output, 0);
 }
 
 static const struct wl_surface_listener surface_listener = {
@@ -10473,14 +10483,6 @@ static const struct wl_keyboard_listener keyboard_listener = {
 /*  Drag and drop (wl_data_device)                                     */
 /* ------------------------------------------------------------------ */
 
-static int dnd_hexval(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static void path_to_uri(const char *path, char *out, size_t n)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -10507,7 +10509,7 @@ static void uri_to_path(const char *uri, char *out, size_t n)
     size_t j = 0;
     for (; *uri && *uri != '\r' && *uri != '\n' && j + 1 < n; uri++) {
         if (*uri == '%' && uri[1] && uri[2]) {
-            int hi = dnd_hexval(uri[1]), lo = dnd_hexval(uri[2]);
+            int hi = hex_nibble(uri[1]), lo = hex_nibble(uri[2]);
             if (hi >= 0 && lo >= 0) {
                 out[j++] = (char)(hi * 16 + lo);
                 uri += 2;
@@ -10681,6 +10683,13 @@ static char *clip_build_payload(App *a, const char *mime, size_t *out_len)
     return buf;
 }
 
+static void data_source_target_noop(void *data, struct wl_data_source *source,
+                                    const char *mime)
+{ (void)data; (void)source; (void)mime; }
+
+static void data_source_noop(void *data, struct wl_data_source *source)
+{ (void)data; (void)source; }
+
 static void clip_source_send(void *data, struct wl_data_source *source,
                              const char *mime, int fd)
 {
@@ -10690,10 +10699,6 @@ static void clip_source_send(void *data, struct wl_data_source *source,
     char *buf = clip_build_payload(a, mime ? mime : "", &len);
     clip_write_enqueue(a, fd, buf, len);
 }
-
-static void clip_source_target(void *data, struct wl_data_source *source,
-                               const char *mime)
-{ (void)data; (void)source; (void)mime; }
 
 static void clip_source_cancelled(void *data, struct wl_data_source *source)
 {
@@ -10708,19 +10713,15 @@ static void clip_source_cancelled(void *data, struct wl_data_source *source)
     memset(&a->clip_snap, 0, sizeof a->clip_snap);
 }
 
-static void clip_source_drop(void *data, struct wl_data_source *source)
-{ (void)data; (void)source; }
-static void clip_source_finished(void *data, struct wl_data_source *source)
-{ (void)data; (void)source; }
 static void clip_source_action(void *data, struct wl_data_source *source,
                                uint32_t action)
 { (void)data; (void)source; (void)action; }
 
 static const struct wl_data_source_listener clip_source_listener = {
-    .target = clip_source_target, .send = clip_source_send,
+    .target = data_source_target_noop, .send = clip_source_send,
     .cancelled = clip_source_cancelled,
-    .dnd_drop_performed = clip_source_drop,
-    .dnd_finished = clip_source_finished,
+    .dnd_drop_performed = data_source_noop,
+    .dnd_finished = data_source_noop,
     .action = clip_source_action,
 };
 
@@ -11020,13 +11021,8 @@ static void dnd_source_send(void *data, struct wl_data_source *source,
     close(fd);
 }
 
-static void dnd_source_target(void *data, struct wl_data_source *source,
-                              const char *mime)
-{ (void)data; (void)source; (void)mime; }
-
-static void dnd_source_cancelled(void *data, struct wl_data_source *source)
+static void dnd_source_reset(App *a, struct wl_data_source *source)
 {
-    App *a = data;
     if (a->dnd_source == source) {
         wl_data_source_destroy(source);
         a->dnd_source = NULL;
@@ -11038,20 +11034,9 @@ static void dnd_source_cancelled(void *data, struct wl_data_source *source)
     a->n_dnd_paths = 0;
 }
 
-static void dnd_source_drop_performed(void *data, struct wl_data_source *source)
-{ (void)data; (void)source; }
-
-static void dnd_source_finished(void *data, struct wl_data_source *source)
+static void dnd_source_done(void *data, struct wl_data_source *source)
 {
-    App *a = data;
-    if (a->dnd_source == source) {
-        wl_data_source_destroy(source);
-        a->dnd_source = NULL;
-        a->dnd_actions_set = 0;
-    }
-    dnd_icon_destroy(a);
-    a->dnd_pending = 0;
-    a->n_dnd_paths = 0;
+    dnd_source_reset(data, source);
 }
 
 static void dnd_source_action(void *data, struct wl_data_source *source,
@@ -11063,10 +11048,10 @@ static void dnd_source_action(void *data, struct wl_data_source *source,
 }
 
 static const struct wl_data_source_listener dnd_source_listener = {
-    .target = dnd_source_target, .send = dnd_source_send,
-    .cancelled = dnd_source_cancelled,
-    .dnd_drop_performed = dnd_source_drop_performed,
-    .dnd_finished = dnd_source_finished, .action = dnd_source_action,
+    .target = data_source_target_noop, .send = dnd_source_send,
+    .cancelled = dnd_source_done,
+    .dnd_drop_performed = data_source_noop,
+    .dnd_finished = dnd_source_done, .action = dnd_source_action,
 };
 
 /* Build a small surface showing the dragged item's icon.  The compositor
@@ -11783,15 +11768,19 @@ static int wayland_start(App *a)
     return 1;
 }
 
-/* Stop any in-flight laps when the shared toggle is switched off. */
-static void appearance_menu_stop_lap(Menu *m)
+static int menu_stop_lap_node(Menu *m, void *ctx)
 {
-    if (!m) return;
+    (void)ctx;
     m->popup_anim_active = 0;
     m->popup_anim_start = 0.0;
     m->dirty = 1;
-    for (int i = 0; i < m->n; i++)
-        appearance_menu_stop_lap(m->items[i].sub);
+    return 0;
+}
+
+/* Stop any in-flight laps when the shared toggle is switched off. */
+static void appearance_menu_stop_lap(Menu *m)
+{
+    menu_tree_walk(m, menu_stop_lap_node, NULL);
 }
 
 static int appearance_config_bool(const char *value)
@@ -12131,15 +12120,17 @@ static void state_save(App *a)
     fclose(f);
 }
 
+static int menu_done_node(Menu *m, void *ctx)
+{
+    (void)ctx;
+    return m->done;
+}
+
 /* Check the whole tree before closing it. Closing from inside the recursion
  * would free the Menu whose item array the caller is still walking. */
 static int menu_tree_done(const Menu *m)
 {
-    if (!m) return 0;
-    if (m->done) return 1;
-    for (int i = 0; i < m->n; i++)
-        if (menu_tree_done(m->items[i].sub)) return 1;
-    return 0;
+    return menu_tree_walk((Menu *)m, menu_done_node, NULL);
 }
 
 static void menu_handle_done(App *a, Menu *m)
@@ -12397,14 +12388,7 @@ static void app_cleanup(App *a)
         if (a->thumbs[i].sf) cairo_surface_destroy(a->thumbs[i].sf);
         a->thumbs[i].sf = NULL;
     }
-    if (g_ambient_glow) {
-        cairo_surface_destroy(g_ambient_glow);
-        g_ambient_glow = NULL;
-    }
-    if (g_sidebar_glow) {
-        cairo_surface_destroy(g_sidebar_glow);
-        g_sidebar_glow = NULL;
-    }
+    glow_destroy();
     g_glow_accent = 0;
     if (a->measure) { cairo_destroy(a->measure); a->measure = NULL; }
     if (a->measure_surf) {
@@ -12534,6 +12518,10 @@ int main(int argc, char **argv)
     app.anchor = -1;
     app.hist_pos = -1;
     app.sidebar_drive = -1;
+    /* Hover targets start empty: 0 would paint the first row and the back
+     * arrow as hovered until the pointer first enters the window. */
+    app.hover_row = -1;
+    app.hover_btn = -1;
     app.hover_side = -1;
     app.side_hov_last = -2;
     app.pointer_x = -1.0;
