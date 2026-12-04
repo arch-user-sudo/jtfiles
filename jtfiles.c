@@ -593,6 +593,35 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
     return w;
 }
 
+/* Draw text with a dark outline so short file-type labels stay legible
+ * on the light card fill. */
+static double text_draw_outlined(cairo_t *cr, const char *text, double size,
+                                 int weight, unsigned hex, double alpha,
+                                 double x, double y, int align, double spacing,
+                                 double outline)
+{
+    if (!text || !*text) return 0.0;
+    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
+    PangoRectangle logical;
+    pango_layout_get_pixel_extents(l, NULL, &logical);
+    double w = logical.width;
+    if (align == ALIGN_CENTER) x -= w / 2.0;
+    else if (align == ALIGN_RIGHT) x -= w;
+    cairo_save(cr);
+    cairo_move_to(cr, x, y);
+    pango_cairo_layout_path(cr, l);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.95);
+    cairo_set_line_width(cr, outline);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_stroke_preserve(cr);
+    rgba(cr, hex, alpha);
+    cairo_fill(cr);
+    cairo_restore(cr);
+    g_object_unref(l);
+    return w;
+}
+
 static void ui_ellipsize(cairo_t *cr, char *buf, size_t cap, double size,
                          int weight, double max_w)
 {
@@ -697,19 +726,24 @@ static void icon_accent_fill(cairo_t *cr, double x, double y,
     cairo_pattern_destroy(p);
 }
 
-/* All file-type glyphs share the folder icon's visual height in 48px space. */
+/* The generic file card matches the folder body exactly. */
 #define ICON_BODY_TOP    12.0
 #define ICON_BODY_BOTTOM 42.0
 #define ICON_BODY_H      (ICON_BODY_BOTTOM - ICON_BODY_TOP)
+#define ICON_FILE_LEFT   5.0
+#define ICON_FILE_RIGHT  43.0
+#define ICON_FILE_TOP    17.0
+#define ICON_FILE_BOTTOM 42.0
+#define ICON_FILE_H      (ICON_FILE_BOTTOM - ICON_FILE_TOP)
 
 static void icon_file_path(cairo_t *cr)
 {
     cairo_new_path(cr);
-    cairo_move_to(cr, 13.0, ICON_BODY_TOP);
-    cairo_line_to(cr, 31.0, ICON_BODY_TOP);
-    cairo_line_to(cr, 39.0, 20.0);
-    cairo_line_to(cr, 39.0, ICON_BODY_BOTTOM);
-    cairo_line_to(cr, 13.0, ICON_BODY_BOTTOM);
+    cairo_move_to(cr, ICON_FILE_LEFT, ICON_FILE_TOP);
+    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
+    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
+    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_BOTTOM);
+    cairo_line_to(cr, ICON_FILE_LEFT, ICON_FILE_BOTTOM);
     cairo_close_path(cr);
 }
 
@@ -723,20 +757,21 @@ static void icon_file_body(cairo_t *cr, const char *label)
     cairo_stroke(cr);
 
     cairo_new_path(cr);
-    cairo_move_to(cr, 31.0, ICON_BODY_TOP);
-    cairo_line_to(cr, 31.0, 20.0);
-    cairo_line_to(cr, 39.0, 20.0);
+    cairo_move_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
+    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP + 8.0);
+    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
     cairo_close_path(cr);
     rgba(cr, C_ACCENT_LO, 0.95);
     cairo_fill(cr);
 
-    rounded_rect(cr, 16.5, ICON_BODY_TOP, 3.0, ICON_BODY_H, 1.5);
+    rounded_rect(cr, ICON_FILE_LEFT + 3.5, ICON_FILE_TOP, 3.0, ICON_FILE_H, 1.5);
     rgba(cr, C_ACCENT, 0.90);
     cairo_fill(cr);
 
     if (label && *label)
-        text_draw(cr, label, 9, 700, C_ACCENT, 0.95,
-                  27.0, ICON_BODY_BOTTOM - 9.0, ALIGN_CENTER, 0.6);
+        text_draw_outlined(cr, label, 9, 700, C_ACCENT, 0.95,
+                           25.0, ICON_FILE_BOTTOM - 9.0, ALIGN_CENTER, 0.6,
+                           2.8);
 }
 
 static void icon_file_label(const char *name, char *out, size_t cap)
@@ -1113,30 +1148,30 @@ static cairo_surface_t *icon_load(const char *name, int target)
         break;
     case ICO_IMAGE:
         icon_file_body(cr, NULL);
-        rounded_rect(cr, 18.0, 23.0, 17.0, 12.0, 2.0);
+        rounded_rect(cr, 16.0, 23.0, 17.0, 12.0, 2.0);
         rgba(cr, C_ACCENT, 0.30);
         cairo_fill(cr);
         cairo_new_path(cr);
-        cairo_move_to(cr, 19.0, 33.0);
-        cairo_line_to(cr, 25.0, 27.0);
-        cairo_line_to(cr, 30.0, 31.0);
-        cairo_line_to(cr, 34.0, 28.0);
-        cairo_line_to(cr, 35.0, 34.0);
+        cairo_move_to(cr, 17.0, 33.0);
+        cairo_line_to(cr, 23.0, 27.0);
+        cairo_line_to(cr, 28.0, 31.0);
+        cairo_line_to(cr, 32.0, 28.0);
+        cairo_line_to(cr, 33.0, 34.0);
         cairo_close_path(cr);
         rgba(cr, C_ACCENT, 0.95);
         cairo_fill(cr);
-        cairo_arc(cr, 31.0, 25.0, 1.8, 0.0, 2.0 * PI);
+        cairo_arc(cr, 29.0, 25.0, 1.8, 0.0, 2.0 * PI);
         rgba(cr, C_FG, 0.85);
         cairo_fill(cr);
         break;
     case ICO_VIDEO:
         icon_file_body(cr, NULL);
-        rounded_rect(cr, 17.0, 23.0, 19.0, 12.0, 3.0);
-        icon_accent_fill(cr, 17.0, 23.0, 19.0, 12.0);
+        rounded_rect(cr, 15.0, 23.0, 19.0, 12.0, 3.0);
+        icon_accent_fill(cr, 15.0, 23.0, 19.0, 12.0);
         cairo_new_path(cr);
-        cairo_move_to(cr, 24.0, 26.0);
-        cairo_line_to(cr, 31.0, 29.0);
-        cairo_line_to(cr, 24.0, 32.0);
+        cairo_move_to(cr, 22.0, 26.0);
+        cairo_line_to(cr, 29.0, 29.0);
+        cairo_line_to(cr, 22.0, 32.0);
         cairo_close_path(cr);
         rgba(cr, C_ON_ACCENT, 0.92);
         cairo_fill(cr);
@@ -1144,7 +1179,7 @@ static cairo_surface_t *icon_load(const char *name, int target)
     case ICO_AUDIO:
         icon_file_body(cr, NULL);
         text_draw(cr, "♪", 18, 700, C_ACCENT, 0.95,
-                  26.0, 21.0, ALIGN_CENTER, 0.0);
+                  24.0, 21.0, ALIGN_CENTER, 0.0);
         break;
     case ICO_DRIVE:
         icon_drive(cr);
@@ -1257,7 +1292,7 @@ static void big_icon_file(cairo_t *cr, const char *label)
 {
     icon_file_path(cr);
     cairo_pattern_t *p = cairo_pattern_create_linear(
-        13.0, ICON_BODY_TOP, 13.0, ICON_BODY_BOTTOM);
+        ICON_FILE_LEFT, ICON_FILE_TOP, ICON_FILE_LEFT, ICON_FILE_BOTTOM);
     cairo_pattern_add_color_stop_rgba(p, 0.0, R_(C_CARD_TOP),
                                       G_(C_CARD_TOP), B_(C_CARD_TOP), 1.0);
     cairo_pattern_add_color_stop_rgba(p, 1.0, R_(C_CARD),
@@ -1270,20 +1305,21 @@ static void big_icon_file(cairo_t *cr, const char *label)
     cairo_stroke(cr);
 
     cairo_new_path(cr);
-    cairo_move_to(cr, 31.0, ICON_BODY_TOP);
-    cairo_line_to(cr, 31.0, 20.0);
-    cairo_line_to(cr, 39.0, 20.0);
+    cairo_move_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP);
+    cairo_line_to(cr, ICON_FILE_RIGHT - 8.0, ICON_FILE_TOP + 8.0);
+    cairo_line_to(cr, ICON_FILE_RIGHT, ICON_FILE_TOP + 8.0);
     cairo_close_path(cr);
     rgba(cr, C_ACCENT, 0.92);
     cairo_fill(cr);
 
-    rounded_rect(cr, 16.5, ICON_BODY_TOP, 3.0, ICON_BODY_H, 1.5);
+    rounded_rect(cr, ICON_FILE_LEFT + 3.5, ICON_FILE_TOP, 3.0, ICON_FILE_H, 1.5);
     rgba(cr, C_ACCENT_HI, 0.92);
     cairo_fill(cr);
 
     if (label && *label)
-        text_draw(cr, label, 10, 700, C_ACCENT_HI, 1.0,
-                  27.0, ICON_BODY_BOTTOM - 8.0, ALIGN_CENTER, 0.8);
+        text_draw_outlined(cr, label, 10, 700, C_ACCENT_HI, 1.0,
+                           25.0, ICON_FILE_BOTTOM - 8.0, ALIGN_CENTER, 0.8,
+                           3.2);
 }
 
 static void big_icon_file_label(const char *name, char *out, size_t cap)
