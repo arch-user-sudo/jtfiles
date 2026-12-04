@@ -1254,6 +1254,41 @@ static void big_icon_folder(cairo_t *cr)
     cairo_stroke(cr);
 }
 
+/* Same open-lid transition as icon_folder_body_open(), kept on the dark
+ * large-view plate so a dragged-over folder does not turn into the solid
+ * accent body used by the small icons. */
+static void big_icon_folder_open(cairo_t *cr, double open)
+{
+    if (open <= 0.0) {
+        big_icon_folder(cr);
+        return;
+    }
+    if (open > 1.0) open = 1.0;
+
+    big_icon_plate(cr, 5.0, 16.0, 38.0, 26.0);
+    rounded_rect(cr, 7.0, 18.2, 34.0, 4.8, 2.4);
+    rgba(cr, C_ACCENT_LO, 0.70);
+    cairo_fill(cr);
+
+    cairo_save(cr);
+    cairo_translate(cr, 5.0, 16.0);
+    cairo_rotate(cr, -0.62 * open);
+    rounded_rect(cr, 0.0, -5.0, 19.0, 8.5, 2.5);
+    rgba(cr, C_ACCENT, 0.95);
+    cairo_fill(cr);
+    rounded_rect(cr, 0.4, -4.6, 18.2, 7.7, 2.2);
+    rgba(cr, C_ACCENT_HI, 0.70);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    cairo_move_to(cr, 9.0, 21.5);
+    cairo_line_to(cr, 39.0, 21.5);
+    rgba(cr, C_ACCENT_HI, 0.40);
+    cairo_set_line_width(cr, 1.2);
+    cairo_stroke(cr);
+}
+
 static void big_icon_glyph(cairo_t *cr, int kind)
 {
     rgba(cr, C_ACCENT_HI, 0.96);
@@ -6862,17 +6897,23 @@ static void thumbnail_draw(cairo_t *cr, cairo_surface_t *sf,
 
 /* Draw the animated drop-target folder directly instead of a cached icon. */
 static void icon_open_folder_draw(App *a, cairo_t *cr, Entry *e,
-                                  double size, double x, double y, double open)
+                                  double size, double x, double y, double open,
+                                  int big)
 {
     cairo_save(cr);
     cairo_translate(cr, x, y);
     cairo_scale(cr, size / 48.0, size / 48.0);
-    icon_folder_body_open(cr, open);
     int kind = icon_kind(e->icon);
-    if (kind == ICO_HOME) icon_home_glyph(cr);
-    else if (kind == ICO_DESKTOP) icon_desktop_glyph(cr);
-    else if (kind == ICO_DOWNLOADS) icon_downloads_glyph(cr);
-    else if (kind == ICO_FOLDER_LINK) icon_link_badge(cr);
+    if (big) {
+        big_icon_folder_open(cr, open);
+        big_icon_glyph(cr, kind);
+    } else {
+        icon_folder_body_open(cr, open);
+        if (kind == ICO_HOME) icon_home_glyph(cr);
+        else if (kind == ICO_DESKTOP) icon_desktop_glyph(cr);
+        else if (kind == ICO_DOWNLOADS) icon_downloads_glyph(cr);
+        else if (kind == ICO_FOLDER_LINK) icon_link_badge(cr);
+    }
     cairo_restore(cr);
     (void)a;
 }
@@ -6882,7 +6923,7 @@ static void icon_draw_entry(App *a, cairo_t *cr, Entry *e,
 {
     double open = e->is_dir ? dnd_folder_open_amount(a, e->path) : 0.0;
     if (open > 0.0) {
-        icon_open_folder_draw(a, cr, e, size, x, y, open);
+        icon_open_folder_draw(a, cr, e, size, x, y, open, big);
         return;
     }
 
