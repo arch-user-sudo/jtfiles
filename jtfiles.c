@@ -80,7 +80,7 @@
 /* ------------------------------------------------------------------ */
 
 /* Fallback interface font; /etc/jt/fonts.conf overrides it when present. */
-#define FONT_FAMILY_DEFAULT "Liberation Sans"
+#define FONT_FAMILY_DEFAULT "Monospace"
 static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
 #define DESIGN_W 1120.0
