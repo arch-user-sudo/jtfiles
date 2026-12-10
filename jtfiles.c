@@ -5498,15 +5498,20 @@ static int menu_item_y(const Menu *m, int idx)
 
 static void menu_measure(App *a, Menu *m)
 {
+    const double lpad = 14.0;
+    const double rpad = 14.0;
     double w = 150.0;
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         if (it->kind == 1) continue;
-        double x = 14.0 + text_width(a->measure, it->label, 13, 400, 0.0);
+        double left = it->kind == 3 ? 29.0 : lpad;
+        double x = left + text_width(a->measure, it->label, 13, 400, 0.0);
         if (it->icon[0]) x += 22.0;
-        if (it->kind == 2) x += 22.0;
+        if (it->kind == 2)
+            x += 28.0; /* gap + submenu arrow */
         else if (it->shortcut[0])
-            x += 14.0 + text_width(a->measure, it->shortcut, 11, 400, 0.0);
+            x += 18.0 + text_width(a->measure, it->shortcut, 11, 400, 0.0);
+        x += rpad;
         if (x > w) w = x;
     }
 
@@ -5526,8 +5531,8 @@ static void menu_measure(App *a, Menu *m)
     m->h = content < max_h ? content : max_h;
     m->max_scroll = content - m->h;
     if (m->max_scroll < 0) m->max_scroll = 0;
-    if (m->max_scroll > 0) w += 12.0;   /* room for the scrollbar */
-    m->w = (int)ceil(w + 14.0);
+    if (m->max_scroll > 0) w += 14.0;   /* room for the scrollbar gutter */
+    m->w = (int)ceil(w);
 
     m->scroll = 0;
     m->scroll_v = 0.0;
@@ -8199,41 +8204,42 @@ static void menu_paint(App *a, Menu *m, ShmBuf *b)
     }
 
     /* Only the rows scroll; the popup frame and later scrollbar stay put. */
+    const double lpad = 14.0;
+    const double rpad = 14.0;
+    const double gutter = m->max_scroll > 0 ? 14.0 : 0.0;
     cairo_save(cr);
-    if (m->max_scroll > 0)
-        cairo_rectangle(cr, 1.0, 1.0, m->w - 11.0, m->h - 2.0);
-    else
-        cairo_rectangle(cr, 1.0, 1.0, m->w - 2.0, m->h - 2.0);
+    cairo_rectangle(cr, 1.0, 1.0, m->w - 2.0 - gutter, m->h - 2.0);
     cairo_clip(cr);
     cairo_translate(cr, 0.0, -m->scroll_v);
 
     int cy = 5;
+    double right = m->w - gutter;
     for (int i = 0; i < m->n; i++) {
         MenuItem *it = &m->items[i];
         int hh = it->kind == 1 ? 9 : 26;
         if (it->kind == 1) {
             rgba(cr, C_FG, 0.09);
             cairo_set_line_width(cr, 1.0);
-            cairo_move_to(cr, 8.0, cy + 4.0);
-            cairo_line_to(cr, m->w - 8.0, cy + 4.0);
+            cairo_move_to(cr, 10.0, cy + 4.0);
+            cairo_line_to(cr, right - 10.0, cy + 4.0);
             cairo_stroke(cr);
         } else {
             int hot = i == m->hover && it->enabled;
             if (hot) {
                 rgba(cr, C_ACCENT, 0.28);
-                rounded_rect(cr, 5.0, cy, m->w - 10.0, hh, 4.0);
+                rounded_rect(cr, 5.0, cy, right - 10.0, hh, 4.0);
                 cairo_fill(cr);
             }
             unsigned col = it->enabled ? (hot ? C_FG : 0xE8E8E8) : C_FAINT;
             if (it->kind == 3 && it->checked) {
                 rgba(cr, C_ACCENT, 0.95);
-                cairo_move_to(cr, 11.0, cy + 12.0);
-                cairo_line_to(cr, 14.5, cy + 16.0);
-                cairo_line_to(cr, 21.0, cy + 7.0);
+                cairo_move_to(cr, 12.0, cy + 12.0);
+                cairo_line_to(cr, 15.5, cy + 16.0);
+                cairo_line_to(cr, 22.0, cy + 7.0);
                 cairo_set_line_width(cr, 2.0);
                 cairo_stroke(cr);
             }
-            double lx = it->kind == 3 ? 29.0 : 14.0;
+            double lx = it->kind == 3 ? 29.0 : lpad;
             if (it->icon[0]) {
                 icon_draw(a, cr, it->icon, 16.0, lx, cy + 5.0);
                 lx += 22.0;
@@ -8242,12 +8248,13 @@ static void menu_paint(App *a, Menu *m, ShmBuf *b)
                       lx, cy + 5.0, ALIGN_LEFT, 0.0);
             if (it->shortcut[0])
                 text_draw(cr, it->shortcut, 11, 400, C_FAINT, 0.9,
-                          m->w - 14.0, cy + 6.0, ALIGN_RIGHT, 0.0);
+                          right - rpad, cy + 6.0, ALIGN_RIGHT, 0.0);
             if (it->kind == 2) {
                 rgba(cr, col, 0.9);
-                cairo_move_to(cr, m->w - 15.0, cy + 9.0);
-                cairo_line_to(cr, m->w - 10.0, cy + 13.0);
-                cairo_line_to(cr, m->w - 15.0, cy + 17.0);
+                double ax = right - rpad;
+                cairo_move_to(cr, ax - 5.0, cy + 9.0);
+                cairo_line_to(cr, ax, cy + 13.0);
+                cairo_line_to(cr, ax - 5.0, cy + 17.0);
                 cairo_close_path(cr);
                 cairo_fill(cr);
             }
