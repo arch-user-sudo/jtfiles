@@ -5052,10 +5052,22 @@ static void dialog_content_changed(App *a)
     a->dlg.dirty = 1;
 }
 
+static void str_trim_inplace(char *s)
+{
+    if (!s) return;
+    char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r'))
+        s[--n] = '\0';
+}
+
 static void dialog_commit(App *a)
 {
     Dialog *d = &a->dialog;
     int reload = d->type == 1 || d->type == 2;
+    if (d->type == 1) str_trim_inplace(d->text);
     if (d->type == 4) {
         if (g_delete_n > 0)
             fs_op_start(a, XOP_DELETE, g_delete_paths, g_delete_n);
