@@ -24,7 +24,6 @@
  *   Up / Down / Home / End   move the selection
  *   Ctrl+H                   show hidden files
  *   Ctrl+E                   toggle icon / list view
- *   Ctrl+Shift+S             toggle smooth scrolling (also in View menu)
  *   Esc                      close a menu or dialog
  *
  * Palette from ~/JTLab/config.h (mirrored locally like the other JT apps):
@@ -1645,7 +1644,6 @@ enum {
     A_GROUP_NONE, A_GROUP_TYPE, A_GROUP_DATE,
     A_NEW_FOLDER, A_NEW_TEXT, A_NEW_SHORTCUT, A_NEW_ZIP,
     A_REFRESH, A_PASTE, A_PASTE_INTO, A_UNDO, A_SELECT_ALL, A_HIDDEN,
-    A_SMOOTH_SCROLL,
     A_GO_BACK, A_GO_FORWARD, A_GO_UP, A_GO_HOME, A_MENU,
     A_DRIVE_OPEN, A_DRIVE_MOUNT, A_DRIVE_UNMOUNT, A_DRIVE_EJECT,
     A_QUIT
@@ -1750,11 +1748,7 @@ struct Menu {
     int max_h;              /* optional per-popup visible-height cap */
     int content_h;          /* full height of all menu rows */
     int max_scroll;         /* content_h - h, in pixels */
-    int scroll;             /* wheel-driven target, in pixels */
-    double scroll_v;        /* visual offset, eased toward scroll */
-    double scroll_shown;    /* whole-pixel value last flagged for a repaint */
-    double scroll_t;        /* timestamp of the last easing step */
-    int scroll_prev;        /* target seen at the previous step */
+    int scroll;             /* wheel-driven offset, in pixels */
     int hover, anchor_x, anchor_y;
     /* Popup-border lap on menu open. */
     double popup_anim_start;
@@ -1985,12 +1979,6 @@ struct App {
     struct xdg_toplevel *toplevel;
 
     int configured, dirty, quit;
-    /* Scroll ease frames set scroll_dirty instead of dirty: the window
-     * chrome (toolbar, sidebar) is unchanged, so those frames can blit the
-     * cached base and repaint only the file list. */
-    int scroll_dirty;
-    cairo_surface_t *base;     /* cached chrome at device resolution */
-    int base_valid, base_w, base_h;
     struct wl_callback *frame_cb;
     ShmBuf bufs[4];
     int scale, fixed_scale, has_argb;
@@ -2040,11 +2028,6 @@ struct App {
     int n_search, cap_search;
     int sort_by, sort_desc, group_by, view, show_hidden;
     int scroll, sidebar_scroll, scroll_max;
-    int smooth_scroll;          /* animated wheel scrolling, persisted */
-    double scroll_v;            /* visual position between scroll targets */
-    double scroll_shown;        /* whole-pixel value last flagged for a repaint */
-    double scroll_t;            /* time of the last animation step */
-    int scroll_prev;            /* target at the previous animation step */
     int sb_drag;                /* scrollbar thumb is being dragged */
     int sb_hover;               /* pointer is over the scrollbar */
     double sb_grab;             /* pointer offset inside the thumb */
@@ -2279,78 +2262,6 @@ static int side_hover_slot(App *a, double x, double y)
         if (i >= 0 && i < a->n_drives) return SIDE_HOV_DRIVE + i;
     }
     return -1;
-}
-
-/* ---- smooth scrolling ------------------------------------------------ */
-
-/* Keep the visual position in step with the target when the change did not
- * come from the wheel (new folder, resize, keyboard navigation, toggle). */
-static void scroll_snap(App *a)
-{
-    a->scroll_v = (double)a->scroll;
-    a->scroll_prev = a->scroll;
-    a->scroll_t = mono_sec();
-}
-
-/* Ease the visual position toward a->scroll. Returns 1 while there is still
- * motion left so the event loop can keep waking at frame rate. */
-/* Sub-pixel snap for scroll offsets. Rows are drawn on a 1/4 px grid: small
- * enough that the motion reads as continuous, large enough that text origins
- * stay on a stable grid instead of landing on arbitrary fractions. */
-#define SCROLL_SNAP_PX 0.25
-static double scroll_snap_val(double v)
-{
-    return floor(v / SCROLL_SNAP_PX + 0.5) * SCROLL_SNAP_PX;
-}
-
-/* Snapped scroll position used by every paint and hit test. */
-static double scroll_px(App *a)
-{
-    if (!a->smooth_scroll) return (double)a->scroll;
-    return scroll_snap_val(a->scroll_v);
-}
-
-static int scroll_tick(App *a)
-{
-    double now = mono_sec();
-    double dt = now - a->scroll_t;
-    a->scroll_t = now;
-    if (dt < 0.0) dt = 0.0;
-    if (dt > 0.1) dt = 0.1;
-
-    /* A new target arriving after an idle stretch must not charge all that
-     * idle time to the first frame; cap it to roughly one vsync so the ease
-     * starts gently instead of snapping most of the way there. */
-    if (a->scroll != a->scroll_prev) {
-        a->scroll_prev = a->scroll;
-        if (dt > 0.05) dt = 1.0 / 60.0;
-    }
-
-    double target = (double)a->scroll;
-    if (!a->smooth_scroll || fabs(target - a->scroll_v) < 0.02) {
-        if (a->scroll_v != target) {
-            a->scroll_v = target;
-            a->scroll_shown = target;
-            a->scroll_dirty = 1;
-        }
-        return 0;
-    }
-    /* Frame-rate independent ease, ~80ms time constant (~400ms to settle).
-     * The loop is woken by wl_surface.frame at presentation boundaries; the
-     * 16ms poll while animating is only a fallback for missed callbacks. */
-    double k = 1.0 - exp(-dt / 0.08);
-    a->scroll_v += (target - a->scroll_v) * k;
-    if (fabs(target - a->scroll_v) < 0.12) a->scroll_v = target;
-    /* Keep the state fractional (the ease itself stays smooth) but only
-     * repaint when the drawn, snapped position actually moves. */
-    {
-        double shown = scroll_snap_val(a->scroll_v);
-        if (fabs(shown - a->scroll_shown) >= SCROLL_SNAP_PX * 0.5) {
-            a->scroll_shown = shown;
-            a->scroll_dirty = 1;
-        }
-    }
-    return a->scroll_v != target;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3150,7 +3061,6 @@ static void dir_load(App *a, const char *path)
         a->scroll = saved_scroll;
         if (a->scroll < 0) a->scroll = 0;
         if (a->scroll > max) a->scroll = max;
-        scroll_snap(a);
     }
     apply_post_xfer_selection(a);
     a->dirty = 1;
@@ -3773,7 +3683,6 @@ static void search_rebuild(App *a, int reset)
     if (a->ctx_kind == CTX_FILE) a->ctx_index = ctx;
 
     a->scroll = 0;
-    scroll_snap(a);
     a->drag_select = 0;
     a->sb_drag = 0;
     a->dirty = 1;
@@ -5677,7 +5586,7 @@ static int menu_item_y(const Menu *m, int idx)
         y += m->items[i].kind == 1 ? 9 : 26;
     /* Submenus anchor to the row as currently drawn, not its scrolled-away
      * position in content space. */
-    y -= (int)scroll_snap_val(m->scroll_v);
+    y -= m->scroll;
     if (y < 0) y = 0;
     if (y > m->h - 20) y = m->h - 20;
     return y;
@@ -5722,9 +5631,6 @@ static void menu_measure(App *a, Menu *m)
     m->w = (int)ceil(w);
 
     m->scroll = 0;
-    m->scroll_v = 0.0;
-    m->scroll_t = mono_sec();
-    m->scroll_prev = 0;
 }
 
 static void menu_scroll_by(Menu *m, int delta)
@@ -5747,48 +5653,6 @@ static void menu_scroll_into_view(Menu *m, int idx)
     int top = m->scroll, bottom = top + m->h - 6;
     if (y0 < top + 6) menu_scroll_by(m, y0 - top - 6);
     else if (y1 > bottom) menu_scroll_by(m, y1 - bottom + 6);
-}
-
-/* Exponential approach toward the wheel target, ticked from the Wayland
- * event loop (no GLib timer here). Mirrors JTLab's scroll_anim behaviour. */
-static int menu_scroll_tick(Menu *m)
-{
-    if (!m) return 0;
-    int animating = 0;
-    double now = mono_sec();
-    double dt = now - m->scroll_t;
-    m->scroll_t = now;
-    if (dt < 0.0) dt = 0.0;
-    if (dt > 0.1) dt = 0.1;
-    if (m->scroll != m->scroll_prev) {
-        int settled = fabs((double)m->scroll_prev - m->scroll_v) < 0.12;
-        m->scroll_prev = m->scroll;
-        if (settled) dt = 0.0;
-    }
-    double target = (double)m->scroll;
-    if (!m->app->smooth_scroll || fabs(target - m->scroll_v) < 0.02) {
-        if (m->scroll_v != target) {
-            m->scroll_v = target;
-            m->scroll_shown = target;
-            m->dirty = 1;
-        }
-    } else {
-        /* ~45ms time constant, same feel as the file-list scroll. */
-        double k = 1.0 - exp(-dt / 0.045);
-        m->scroll_v += (target - m->scroll_v) * k;
-        if (fabs(target - m->scroll_v) < 0.12) m->scroll_v = target;
-        /* Fractional state, whole-pixel repaints: identical rule to the
-         * file-list scroll (and JTLab). */
-        double shown = scroll_snap_val(m->scroll_v);
-        if (fabs(shown - m->scroll_shown) >= SCROLL_SNAP_PX * 0.5) {
-            m->scroll_shown = shown;
-            m->dirty = 1;
-        }
-        animating = m->scroll_v != target;
-    }
-    for (int i = 0; i < m->n; i++)
-        if (m->items[i].sub) animating |= menu_scroll_tick(m->items[i].sub);
-    return animating;
 }
 
 static void popup_configure(void *data, struct xdg_popup *popup,
@@ -5969,8 +5833,8 @@ static int menu_hit(const Menu *m, double x, double y)
 {
     if (x < 0 || y < 0 || x > m->w || y > m->h) return -1;
     /* Hit testing follows what is drawn: convert the viewport y into
-     * content-space y using the same animated offset as menu_paint(). */
-    double vy = y + scroll_snap_val(m->scroll_v);
+     * content-space y using the same scroll offset as menu_paint(). */
+    double vy = y + m->scroll;
     int cy = 5;
     for (int i = 0; i < m->n; i++) {
         int hh = m->items[i].kind == 1 ? 9 : 26;
@@ -5995,9 +5859,6 @@ static void menu_build_sub(App *a, Menu *parent, int idx, uint32_t serial)
         mitem(&tmp, 3, A_VIEW_ICONS, "Medium icons", "", 1)->checked = a->view == VIEW_ICONS;
         mitem(&tmp, 3, A_VIEW_LIST, "Small icons", "", 1)->checked = a->view == VIEW_LIST;
         mitem(&tmp, 3, A_VIEW_DETAILS, "Details", "", 1)->checked = a->view == VIEW_DETAILS;
-        msep(&tmp);
-        mitem(&tmp, 3, A_SMOOTH_SCROLL, "Smooth scrolling", "", 1)->checked =
-            a->smooth_scroll;
         n = tmp.n;
         memcpy(items, tmp.items, (size_t)n * sizeof items[0]);
     } else if (id == SUB_SORT) {
@@ -6249,16 +6110,16 @@ static void action_activate(App *a, int id)
      * each name; the choice is remembered for when search closes. */
     case A_VIEW_LIST:
         if (a->search_active) { a->saved_view = VIEW_LIST; break; }
-        a->view = VIEW_LIST; scroll_snap(a); a->dirty = 1; break;
+        a->view = VIEW_LIST; a->dirty = 1; break;
     case A_VIEW_ICONS:
         if (a->search_active) { a->saved_view = VIEW_ICONS; break; }
-        a->view = VIEW_ICONS; scroll_snap(a); a->dirty = 1; break;
+        a->view = VIEW_ICONS; a->dirty = 1; break;
     case A_VIEW_DETAILS:
         if (a->search_active) { a->saved_view = VIEW_DETAILS; break; }
-        a->view = VIEW_DETAILS; scroll_snap(a); a->dirty = 1; break;
+        a->view = VIEW_DETAILS; a->dirty = 1; break;
     case A_VIEW_TILES:
         if (a->search_active) { a->saved_view = VIEW_TILES; break; }
-        a->view = VIEW_TILES; scroll_snap(a); a->dirty = 1; break;
+        a->view = VIEW_TILES; a->dirty = 1; break;
     case A_SORT_NAME: a->sort_by = SORT_NAME; a->sort_fix_valid = 0; search_sort(a); break;
     case A_SORT_DATE: a->sort_by = SORT_DATE; a->sort_fix_valid = 0; search_sort(a); break;
     case A_SORT_TYPE: a->sort_by = SORT_TYPE; a->sort_fix_valid = 0; search_sort(a); break;
@@ -6312,13 +6173,6 @@ static void action_activate(App *a, int id)
         a->show_hidden = !a->show_hidden;
         dir_load(a, a->cwd);
         status_set(a, a->show_hidden ? "Showing hidden files" : "Hidden files hidden");
-        break;
-    case A_SMOOTH_SCROLL:
-        a->smooth_scroll = !a->smooth_scroll;
-        scroll_snap(a);
-        status_set(a, a->smooth_scroll ? "Smooth scrolling on" :
-                              "Smooth scrolling off");
-        a->dirty = 1;
         break;
     case A_GO_BACK: go_hist(a, -1); break;
     case A_GO_FORWARD: go_hist(a, 1); break;
@@ -7594,7 +7448,7 @@ static int scrollbar_geom(App *a, double *rx, double *ry, double *rw,
     }
     if (max <= 0 || visible <= 0 || total <= visible) return 0;
 
-    double v = scroll_px(a);
+    double v = (double)a->scroll;
     if (v < 0.0) v = 0.0;
     if (v > (double)max) v = (double)max;
     v /= (double)max;
@@ -7617,9 +7471,8 @@ static int scrollbar_geom(App *a, double *rx, double *ry, double *rw,
     return 1;
 }
 
-/* Move the scroll target to a fraction of the scrollbar track. Dragging snaps
- * so the thumb stays under the pointer; other jumps can animate. */
-static void scrollbar_set(App *a, double frac, int snap)
+/* Move the scroll target to a fraction of the scrollbar track. */
+static void scrollbar_set(App *a, double frac)
 {
     double x, y, w, h, ty, th, cur;
     if (!scrollbar_geom(a, &x, &y, &w, &h, &ty, &th, &cur)) return;
@@ -7639,26 +7492,13 @@ static void scrollbar_set(App *a, double frac, int snap)
         max = list_scroll_max(a);
         a->scroll = (int)lround(frac * (double)max);
     }
-    if (snap) scroll_snap(a);
-    else a->scroll_t = mono_sec();
     a->dirty = 1;
 }
 
-/* Hit tests follow what is drawn, not the pending wheel target. */
+/* Hit tests follow what is drawn. */
 static int scroll_hit(App *a)
 {
-    if (!a->smooth_scroll) return a->scroll;
-    int max = view_scroll_max(a);
-    double v = a->scroll_v;
-    if (v < 0.0) v = 0.0;
-    if (v > (double)max) v = (double)max;
-    int idx = (int)floor(v + 0.5);
-    if (a->view == VIEW_ICONS || a->view == VIEW_TILES) {
-        IconGrid g;
-        icon_grid(a, &g);
-        idx = (idx / g.cols) * g.cols;
-    }
-    return idx;
+    return a->scroll;
 }
 
 static int icon_grid_hit(App *a, double x, double y, int *idx)
@@ -7669,9 +7509,9 @@ static int icon_grid_hit(App *a, double x, double y, int *idx)
     int col = (int)((x - g.x0) / g.tw);
     if (col < 0 || col >= g.cols) return 0;
 
-    /* Match the animated row offset used by paint, so the card under the
-     * pointer is the one actually drawn while scrolling. */
-    double sv = scroll_px(a);
+    /* Match the row offset used by paint, so the card under the pointer is
+     * the one actually drawn. */
+    double sv = (double)a->scroll;
     int max = icon_scroll_max(a, &g);
     if (sv < 0.0) sv = 0.0;
     if (sv > (double)max) sv = (double)max;
@@ -7906,9 +7746,8 @@ static void draw_files(App *a, cairo_t *cr)
         if (first > a->scroll_max) first = a->scroll_max;
         a->scroll = first;
 
-        /* Draw from the animated position so rows slide between snapped
-           positions instead of jumping a whole row per wheel step. */
-        double sv = scroll_px(a);
+        /* Draw from the scroll position. */
+        double sv = (double)a->scroll;
         if (sv < 0.0) sv = 0.0;
         if (sv > (double)a->scroll_max) sv = (double)a->scroll_max;
         double srow = sv / (double)g.cols;
@@ -7985,7 +7824,7 @@ static void draw_files(App *a, cairo_t *cr)
         if (first > a->scroll_max) first = a->scroll_max;
         a->scroll = first;
 
-        double sv = scroll_px(a);
+        double sv = (double)a->scroll;
         if (sv < 0.0) sv = 0.0;
         if (sv > (double)a->scroll_max) sv = (double)a->scroll_max;
         int base = (int)floor(sv);
@@ -8385,7 +8224,7 @@ static void menu_paint(App *a, Menu *m, ShmBuf *b)
     cairo_save(cr);
     cairo_rectangle(cr, 1.0, 1.0, m->w - 2.0 - gutter, m->h - 2.0);
     cairo_clip(cr);
-    cairo_translate(cr, 0.0, -scroll_snap_val(m->scroll_v));
+    cairo_translate(cr, 0.0, -(double)m->scroll);
 
     int cy = 5;
     double right = m->w - gutter;
@@ -8448,7 +8287,7 @@ static void menu_paint(App *a, Menu *m, ShmBuf *b)
         if (thumb < 24) thumb = 24;
         if (thumb > th) thumb = th;
         double frac = m->max_scroll > 0
-            ? scroll_snap_val(m->scroll_v) / (double)m->max_scroll : 0.0;
+            ? (double)m->scroll / (double)m->max_scroll : 0.0;
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
         int y = ty + (int)((double)(th - thumb) * frac);
@@ -8665,94 +8504,6 @@ static int app_draw(App *a)
         wl_surface_set_buffer_scale(a->surface, a->scale);
     wl_surface_attach(a->surface, b->buffer, 0, 0);
     /* Damage is in buffer (device-pixel) coordinates, not logical ones. */
-    wl_surface_damage(a->surface, 0, 0, w, h);
-    request_frame_app(a);
-    wl_surface_commit(a->surface);
-    b->busy = 1;
-    return 1;
-}
-
-/* Chrome cached for scroll-ease frames: everything a scroll does not change
- * (background, glow, toolbar, sidebar) rendered once at device resolution.
- * Rebuilt lazily; the main loop clears base_valid after any full draw. */
-static int
-build_base(App *a, int w, int h)
-{
-    if (a->base_valid && a->base_w == w && a->base_h == h)
-        return 1;
-    if (a->base && (a->base_w != w || a->base_h != h)) {
-        cairo_surface_destroy(a->base);
-        a->base = NULL;
-        a->base_w = a->base_h = 0;
-    }
-    if (!a->base) {
-        a->base = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-        if (cairo_surface_status(a->base) != CAIRO_STATUS_SUCCESS) {
-            cairo_surface_destroy(a->base);
-            a->base = NULL;
-            return 0;
-        }
-        a->base_w = w;
-        a->base_h = h;
-    }
-    bg_gradient_fill(a->base, w, h, C_BG_TOP, C_BG);
-    cairo_t *cr = cairo_create(a->base);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, a->scale, a->scale);
-    glow_ensure();
-    glow_paint(cr, g_ambient_glow,
-               SIDEBAR_W + (a->WIN_W - SIDEBAR_W) * 0.62, 120.0, 520.0);
-    draw_toolbar(a, cr);
-    draw_sidebar(a, cr);
-    cairo_destroy(cr);
-    cairo_surface_flush(a->base);
-    a->base_valid = 1;
-    return 1;
-}
-
-/* Scroll-ease frame: the chrome comes from the cached base, so only the file
- * list, its scrollbar and the status text are repainted. Falls back to a full
- * draw when the base cannot be used (dialog open, allocation failure). */
-static int
-app_draw_scroll(App *a)
-{
-    if (!a->configured || !a->surface || !a->shm) return 0;
-    if (a->dialog.type) {
-        a->base_valid = 0;
-        return app_draw(a);
-    }
-    double wd = a->WIN_W * a->scale, hd = a->WIN_H * a->scale;
-    if (!(wd >= 1.0 && hd >= 1.0 && wd <= 16384.0 && hd <= 16384.0)) return 0;
-    int w = (int)lround(wd), h = (int)lround(hd);
-    if (!build_base(a, w, h))
-        return app_draw(a);
-    ShmBuf *b = next_buffer(a, a->bufs, NBUFS, w, h);
-    if (!b) return 0;
-
-    cairo_surface_t *surf = cairo_image_surface_create_for_data(
-        b->data, CAIRO_FORMAT_ARGB32, w, h, w * 4);
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(surf);
-        return 0;
-    }
-    cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_set_source_surface(cr, a->base, 0, 0);
-    cairo_paint(cr);
-    cairo_scale(cr, a->scale, a->scale);
-
-    a->thumb_frame++;
-    a->thumb_queued_this_frame = 0;
-    draw_files(a, cr);
-    draw_scrollbar(a, cr);
-    draw_status(a, cr);
-
-    cairo_destroy(cr);
-    cairo_surface_flush(surf);
-    cairo_surface_destroy(surf);
-    if (wl_surface_get_version(a->surface) >= 3)
-        wl_surface_set_buffer_scale(a->surface, a->scale);
-    wl_surface_attach(a->surface, b->buffer, 0, 0);
     wl_surface_damage(a->surface, 0, 0, w, h);
     request_frame_app(a);
     wl_surface_commit(a->surface);
@@ -9038,7 +8789,7 @@ static void pointer_motion(void *data, struct wl_pointer *pointer,
             double sx, sy, sw, sh, sty, sth, sf;
             if (scrollbar_geom(a, &sx, &sy, &sw, &sh, &sty, &sth, &sf))
                 scrollbar_set(a, (a->pointer_y - a->sb_grab - sy) /
-                              (sh - sth), 1);
+                              (sh - sth));
             a->dirty = 1;
             update_cursor(a);
             return;
@@ -9204,7 +8955,7 @@ static void main_click(App *a, uint32_t serial, double x, double y, int button)
         x >= sx - 5.0 && x <= sx + sw + 5.0 && y >= sy && y <= sy + sh) {
         a->sb_drag = 1;
         a->sb_grab = (y >= sty && y < sty + sth) ? y - sty : sth / 2.0;
-        scrollbar_set(a, (y - a->sb_grab - sy) / (sh - sth), 1);
+        scrollbar_set(a, (y - a->sb_grab - sy) / (sh - sth));
         return;
     }
     if (y >= a->WIN_H - STATUS_H) return;
@@ -9484,9 +9235,6 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
         if (a->scroll < 0) a->scroll = 0;
         if (a->scroll > a->scroll_max) a->scroll = a->scroll_max;
     }
-    /* Mark when the wheel changed the target so the first eased frame uses
-     * the real elapsed time rather than a stale idle timestamp. */
-    a->scroll_t = mono_sec();
     a->dirty = 1;
 }
 
@@ -9658,7 +9406,6 @@ static void scroll_index_into_view(App *a, int idx)
     }
     if (a->scroll < 0) a->scroll = 0;
     if (a->scroll > a->scroll_max) a->scroll = a->scroll_max;
-    scroll_snap(a);
 }
 
 /* Apply a --select request after navigate().  The first configure can change
@@ -9767,9 +9514,6 @@ static void keyboard_key_apply(App *a, xkb_keysym_t sym, uint32_t key,
     if (ctrl && sym == XKB_KEY_v) { action_activate(a, A_PASTE); return; }
     if (ctrl && sym == XKB_KEY_a) { action_activate(a, A_SELECT_ALL); return; }
     if (ctrl && sym == XKB_KEY_h) { action_activate(a, A_HIDDEN); return; }
-    if (ctrl && shift && (sym == XKB_KEY_s || sym == XKB_KEY_S)) {
-        action_activate(a, A_SMOOTH_SCROLL); return;
-    }
     if (ctrl && sym == XKB_KEY_e) {
         int list_on = a->view == VIEW_LIST || a->view == VIEW_DETAILS;
         action_activate(a, list_on ? A_VIEW_ICONS : A_VIEW_DETAILS);
@@ -9801,7 +9545,6 @@ static void keyboard_key_apply(App *a, xkb_keysym_t sym, uint32_t key,
             if (shift && a->anchor >= 0) select_range(a, 0);
             else select_one(a, 0);
             a->scroll = 0;
-            scroll_snap(a);
             a->ctx_kind = CTX_FILE;
             a->ctx_index = 0;
             a->dirty = 1;
@@ -9815,7 +9558,6 @@ static void keyboard_key_apply(App *a, xkb_keysym_t sym, uint32_t key,
             else select_one(a, last);
             a->scroll_max = view_scroll_max(a);
             a->scroll = a->scroll_max;
-            scroll_snap(a);
             a->ctx_kind = CTX_FILE;
             a->ctx_index = last;
             a->dirty = 1;
@@ -9996,7 +9738,6 @@ static void toplevel_configure(void *data, struct xdg_toplevel *t,
         apply_pending_select(a);
         a->pending_select_stage = 2;
     }
-    scroll_snap(a);
     a->dirty = 1;
 }
 
@@ -12388,7 +12129,6 @@ static void state_load(App *a)
     a->group_by = GROUP_NONE;
     a->view = VIEW_DETAILS;
     a->show_hidden = 0;
-    a->smooth_scroll = 1;
     char path[512];
     state_path(path, sizeof path);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -12417,7 +12157,6 @@ static void state_load(App *a)
         else if (!strcmp(key, "group")) a->group_by = v;
         else if (!strcmp(key, "view")) a->view = v;
         else if (!strcmp(key, "hidden")) a->show_hidden = v != 0;
-        else if (!strcmp(key, "smooth")) a->smooth_scroll = v != 0;
     }
     fclose(f);
 }
@@ -12455,9 +12194,9 @@ static void state_save(App *a)
     if (!f) { close(fd); return; }
     fprintf(f, "width=%d\nheight=%d\nmaximized=%d\n", a->state_w, a->state_h,
             a->state_maximized ? 1 : 0);
-    fprintf(f, "sort=%d\ndesc=%d\ngroup=%d\nview=%d\nhidden=%d\nsmooth=%d\n",
+    fprintf(f, "sort=%d\ndesc=%d\ngroup=%d\nview=%d\nhidden=%d\n",
             a->sort_by, a->sort_desc ? 1 : 0, a->group_by, a->view,
-            a->show_hidden ? 1 : 0, a->smooth_scroll ? 1 : 0);
+            a->show_hidden ? 1 : 0);
     for (int i = 0; i < a->n_favorites; i++)
         fprintf(f, "favorite=%s\n", a->favorites[i]);
     for (int i = 0; i < n_old_defaults; i++)
@@ -12889,7 +12628,6 @@ int main(int argc, char **argv)
 
     state_load(&app);
     app.saved_view = app.view;
-    scroll_snap(&app);
     if (!accent_cli(&argc, argv)) {
         app_cleanup(&app);
         return 1;
@@ -12980,9 +12718,7 @@ int main(int argc, char **argv)
             accent_conf_poll(&app);
         }
 
-        animating = menu_scroll_tick(app.menu);
         menu_tree_tick(app.menu, mono_sec());
-        if (scroll_tick(&app)) animating = 1;
         if (side_hover_tick(&app)) animating = 1;
         if (post_sel_anim_tick(&app)) animating = 1;
         if (dnd_folder_anim_active(&app)) {
@@ -12993,14 +12729,7 @@ int main(int argc, char **argv)
         if (app.dirty) {
             /* Only clear the bit after a real paint; a failed draw must not
              * silently drop the update. */
-            if (app_draw(&app)) {
-                app.dirty = 0;
-                /* Chrome may have changed: the scroll-frame base is rebuilt
-                 * lazily from the next scroll frame. */
-                app.base_valid = 0;
-            }
-        } else if (app.scroll_dirty) {
-            if (app_draw_scroll(&app)) app.scroll_dirty = 0;
+            if (app_draw(&app)) app.dirty = 0;
         }
         menu_draw_tree(&app, app.menu);
         if (app.xfer.active) xfer_draw(&app);
