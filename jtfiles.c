@@ -261,6 +261,34 @@ static void bg_gradient_fill(cairo_surface_t *surf, int w, int h,
     cairo_surface_mark_dirty(surf);
 }
 
+/* The dithered background depends only on the target size, so render it
+ * once into a cached surface and blit that on later frames. */
+static cairo_surface_t *g_bg_surface;
+static int g_bg_surface_w, g_bg_surface_h;
+
+static void bg_gradient_paint(cairo_t *cr)
+{
+    cairo_surface_t *target = cairo_get_target(cr);
+    int w = cairo_image_surface_get_width(target);
+    int h = cairo_image_surface_get_height(target);
+
+    if (!g_bg_surface || g_bg_surface_w != w || g_bg_surface_h != h) {
+        if (g_bg_surface)
+            cairo_surface_destroy(g_bg_surface);
+        g_bg_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        bg_gradient_fill(g_bg_surface, w, h, C_BG_TOP, C_BG);
+        g_bg_surface_w = w;
+        g_bg_surface_h = h;
+    }
+
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, g_bg_surface, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
 /* ---- jtsettings-style soft background glows ------------------------ */
 
 #define JT_GLOW_SIZE 256
@@ -8470,11 +8498,9 @@ static int app_draw(App *a)
         return 0;
     }
     /* The background gradient is fully opaque, so it doubles as the clear:
-     * no separate SOURCE fill. It is written straight into the buffer with
-     * Bayer dithering (see bg_gradient_fill) because its 4-5 levels over
-     * the window height would otherwise band into hard stripes. */
-    bg_gradient_fill(surf, w, h, C_BG_TOP, C_BG);
+     * no separate SOURCE fill. Cached by size (see bg_gradient_paint). */
     cairo_t *cr = cairo_create(surf);
+    bg_gradient_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, a->scale, a->scale);
 
