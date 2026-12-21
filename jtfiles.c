@@ -357,6 +357,8 @@ static cairo_surface_t *glow_make(int size, double inner_ratio,
     return s;
 }
 
+static void glow_cache_clear(void);
+
 static void glow_destroy(void)
 {
     if (g_ambient_glow) {
@@ -367,6 +369,7 @@ static void glow_destroy(void)
         cairo_surface_destroy(g_sidebar_glow);
         g_sidebar_glow = NULL;
     }
+    glow_cache_clear();
 }
 
 static void glow_ensure(void)
@@ -381,17 +384,76 @@ static void glow_ensure(void)
     g_glow_accent = accent_rgb;
 }
 
+/* Upscaling the dithered glow with a bilinear filter dominates the paint
+ * cost, so each (source, device size) pair is scaled once into a cached
+ * surface and painted 1:1 on later frames. */
+#define GLOW_CACHE 4
+static struct {
+    cairo_surface_t *src;
+    cairo_surface_t *scaled;
+    int px;
+} g_glow_cache[GLOW_CACHE];
+static int g_glow_cache_next;
+
+static void glow_cache_clear(void)
+{
+    for (int i = 0; i < GLOW_CACHE; i++) {
+        if (g_glow_cache[i].scaled)
+            cairo_surface_destroy(g_glow_cache[i].scaled);
+        memset(&g_glow_cache[i], 0, sizeof g_glow_cache[i]);
+    }
+    g_glow_cache_next = 0;
+}
+
+static cairo_surface_t *glow_scaled_get(cairo_surface_t *s, int px)
+{
+    for (int i = 0; i < GLOW_CACHE; i++)
+        if (g_glow_cache[i].src == s && g_glow_cache[i].px == px)
+            return g_glow_cache[i].scaled;
+    int size = cairo_image_surface_get_width(s);
+    if (size <= 0 || px <= 0) return NULL;
+    cairo_surface_t *sc = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                    px, px);
+    if (cairo_surface_status(sc) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(sc);
+        return NULL;
+    }
+    cairo_t *scr = cairo_create(sc);
+    cairo_scale(scr, (double)px / (double)size, (double)px / (double)size);
+    cairo_set_source_surface(scr, s, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(scr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(scr);
+    cairo_destroy(scr);
+
+    int slot = g_glow_cache_next;
+    g_glow_cache_next = (g_glow_cache_next + 1) % GLOW_CACHE;
+    if (g_glow_cache[slot].scaled)
+        cairo_surface_destroy(g_glow_cache[slot].scaled);
+    g_glow_cache[slot].src = s;
+    g_glow_cache[slot].scaled = sc;
+    g_glow_cache[slot].px = px;
+    return sc;
+}
+
 static void glow_paint(cairo_t *cr, cairo_surface_t *s,
                        double cx, double cy, double radius)
 {
     if (!s) return;
     int size = cairo_image_surface_get_width(s);
-    double k = (2.0 * radius) / (double)size;
+    if (size <= 0) return;
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    double scale = m.xx;
+    if (!(scale > 0.0)) scale = 1.0;
+    int px = (int)lround(2.0 * radius * scale);
+    if (px < 1) return;
+    cairo_surface_t *scaled = glow_scaled_get(s, px);
+    if (!scaled) return;
+    /* Paint in device space: the cached surface already carries the scale. */
     cairo_save(cr);
-    cairo_translate(cr, cx - radius, cy - radius);
-    cairo_scale(cr, k, k);
-    cairo_set_source_surface(cr, s, 0.0, 0.0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_identity_matrix(cr);
+    cairo_set_source_surface(cr, scaled, cx * scale - px / 2.0,
+                             cy * scale - px / 2.0);
     cairo_paint(cr);
     cairo_restore(cr);
 }
@@ -428,6 +490,37 @@ static double mono_sec(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
+
+/* ---- TEMP PROF: timing instrumentation, removed after tuning ---- */
+enum { PROF_DRAW, PROF_BG, PROF_GLOW, PROF_TOOLBAR, PROF_SIDEBAR, PROF_FILES,
+       PROF_SCROLL, PROF_STATUS, PROF_DIALOG, PROF_FLUSH, PROF_DIRLOAD,
+       PROF_ICON_DRAW, PROF_ICON_LOAD, PROF_LAYOUT, PROF_ELLIPSIZE,
+       PROF_SIZETEXT, PROF_TEXT, PROF_SHOW, PROF_N };
+static const char *const prof_names[PROF_N] = {
+    "app_draw", "bg_gradient", "glow", "toolbar", "sidebar", "files",
+    "scrollbar", "status", "dialog", "flush+attach", "dir_load",
+    "icon_draw_entry", "icon_load", "layout_make", "ui_ellipsize",
+    "entry_size_text", "text_measure", "text_show",
+};
+static double prof_sec[PROF_N];
+static long prof_calls[PROF_N];
+
+static void prof_add(int slot, double dt)
+{
+    prof_sec[slot] += dt;
+    prof_calls[slot]++;
+}
+
+static void prof_report(void)
+{
+    fprintf(stderr, "\n=== PROF REPORT ===\n");
+    for (int i = 0; i < PROF_N; i++)
+        if (prof_calls[i])
+            fprintf(stderr, "%-15s %9.3f ms total %6ld calls %9.3f ms/call\n",
+                    prof_names[i], prof_sec[i] * 1000.0, prof_calls[i],
+                    prof_sec[i] * 1000.0 / (double)prof_calls[i]);
+}
+/* ---- END TEMP PROF ---- */
 
 /* ---- accent: identical derivation to jtspeedtest ------------------ */
 
@@ -706,11 +799,14 @@ static PangoFontDescription *font_get(double size, int weight)
 
 /* Drop every cached description after the family changes; each one embeds the
  * family it was created with. */
+static void ell_cache_clear(void);
+
 static void font_cache_clear(void)
 {
     for (int i = 0; i < g_font_count; i++)
         pango_font_description_free(g_fonts[i].fd);
     g_font_count = 0;
+    ell_cache_clear();
 }
 
 /* Shared, world-writable interface font written by jtsettings. Accepts
@@ -764,6 +860,7 @@ static int fonts_config_load(void)
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
                                 double size, int weight, double spacing)
 {
+    double _p0 = mono_sec();
     PangoLayout *l = pango_cairo_create_layout(cr);
     pango_layout_set_font_description(l, font_get(size, weight));
     pango_layout_set_text(l, text ? text : "", -1);
@@ -774,6 +871,7 @@ static PangoLayout *layout_make(cairo_t *cr, const char *text,
         pango_layout_set_attributes(l, attrs);
         pango_attr_list_unref(attrs);
     }
+    prof_add(PROF_LAYOUT, mono_sec() - _p0);
     return l;
 }
 
@@ -781,10 +879,12 @@ static PangoLayout *text_measure(cairo_t *cr, const char *text, double size,
                                  int weight, double spacing, double *width)
 {
     if (!text || !*text) return NULL;
+    double _p0 = mono_sec();
     PangoLayout *l = layout_make(cr, text, size, weight, spacing);
     PangoRectangle logical;
     pango_layout_get_pixel_extents(l, NULL, &logical);
     *width = logical.width;
+    prof_add(PROF_TEXT, mono_sec() - _p0);
     return l;
 }
 
@@ -809,7 +909,9 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
     else if (align == ALIGN_RIGHT) x -= w;
     cairo_move_to(cr, x, y);
     rgba(cr, hex, alpha);
+    double _p0 = mono_sec();
     pango_cairo_show_layout(cr, l);
+    prof_add(PROF_SHOW, mono_sec() - _p0);
     g_object_unref(l);
     return w;
 }
@@ -841,22 +943,75 @@ static double text_draw_outlined(cairo_t *cr, const char *text, double size,
     return w;
 }
 
+/* Ellipsized-label memo. The same rows are re-measured on every repaint
+ * (hover, caret, animations, scrolling back), and the linear trim below
+ * re-shapes the string once per dropped byte. Caching the exact output of
+ * that trim keeps the result byte-identical while making repaints cheap. */
+#define ELL_CACHE 256
+static struct {
+    unsigned long long hash;
+    double size;
+    double max_w;
+    int weight;
+    char out[NAME_MAX + 1];
+} g_ell_cache[ELL_CACHE];
+static int g_ell_cache_next;
+
+static void ell_cache_clear(void)
+{
+    memset(g_ell_cache, 0, sizeof g_ell_cache);
+    g_ell_cache_next = 0;
+}
+
+static unsigned long long hash_str(const char *s)
+{
+    unsigned long long h = 1469598103934665603ULL; /* FNV-1a 64 */
+    for (; *s; s++) {
+        h ^= (unsigned char)*s;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static void ui_ellipsize(cairo_t *cr, char *buf, size_t cap, double size,
                          int weight, double max_w)
 {
     (void)cap;
-    if (text_width(cr, buf, size, weight, 0.0) <= max_w) return;
+    double _p0 = mono_sec();
+    unsigned long long h = hash_str(buf);
+    for (int i = 0; i < ELL_CACHE; i++) {
+        if (g_ell_cache[i].hash == h && g_ell_cache[i].size == size &&
+            g_ell_cache[i].weight == weight && g_ell_cache[i].max_w == max_w) {
+            snprintf(buf, cap, "%s", g_ell_cache[i].out);
+            prof_add(PROF_ELLIPSIZE, mono_sec() - _p0);
+            return;
+        }
+    }
     size_t n = strlen(buf);
-    if (n < 2) return;
-    while (n > 1 && text_width(cr, buf, size, weight, 0.0) > max_w) {
-        buf[n - 1] = '\0';
-        n--;
+    if (text_width(cr, buf, size, weight, 0.0) <= max_w) {
+        /* Remember the fit as well: most labels are not truncated. */
+    } else if (n < 2) {
+        prof_add(PROF_ELLIPSIZE, mono_sec() - _p0);
+        return;
+    } else {
+        while (n > 1 && text_width(cr, buf, size, weight, 0.0) > max_w) {
+            buf[n - 1] = '\0';
+            n--;
+        }
+        if (n > 1) {
+            buf[n - 1] = '.';
+            if (n > 2) buf[n - 2] = '.';
+            if (n > 3) buf[n - 3] = '.';
+        }
     }
-    if (n > 1) {
-        buf[n - 1] = '.';
-        if (n > 2) buf[n - 2] = '.';
-        if (n > 3) buf[n - 3] = '.';
-    }
+    int slot = g_ell_cache_next;
+    g_ell_cache_next = (g_ell_cache_next + 1) % ELL_CACHE;
+    g_ell_cache[slot].hash = h;
+    g_ell_cache[slot].size = size;
+    g_ell_cache[slot].weight = weight;
+    g_ell_cache[slot].max_w = max_w;
+    snprintf(g_ell_cache[slot].out, sizeof g_ell_cache[slot].out, "%s", buf);
+    prof_add(PROF_ELLIPSIZE, mono_sec() - _p0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1411,6 +1566,7 @@ static int icon_draw_common(cairo_t *cr, int kind)
 
 static cairo_surface_t *icon_load(const char *name, int target)
 {
+    double _p0 = mono_sec();
     cairo_t *cr;
     cairo_surface_t *sf = icon_canvas_begin(name, target, &cr);
     if (!sf) return NULL;
@@ -1477,6 +1633,7 @@ static cairo_surface_t *icon_load(const char *name, int target)
 
     cairo_destroy(cr);
     if (icon_toolbar_name(name)) icon_force_opaque(sf);
+    prof_add(PROF_ICON_LOAD, mono_sec() - _p0);
     return sf;
 }
 
@@ -2913,6 +3070,7 @@ static void entry_count(App *a, Entry *e)
 
 static void entry_size_text(App *a, Entry *e, char *out, size_t n)
 {
+    double _p0 = mono_sec();
     if (e->is_dir) {
         entry_count(a, e);
         if (e->count_state != 1) {
@@ -2920,9 +3078,11 @@ static void entry_size_text(App *a, Entry *e, char *out, size_t n)
         } else {
             fmt_size(out, n, e->size);
         }
+        prof_add(PROF_SIZETEXT, mono_sec() - _p0);
         return;
     }
     fmt_size(out, n, e->size);
+    prof_add(PROF_SIZETEXT, mono_sec() - _p0);
 }
 
 /* Nemo refreshes a folder as soon as the kernel reports a change instead of
@@ -2983,7 +3143,7 @@ static void watch_tick(App *a)
     dir_load(a, a->cwd);
 }
 
-static void dir_load(App *a, const char *path)
+static void dir_load_body(App *a, const char *path)
 {
     char real[PATH_MAX];
     if (!realpath(path, real)) snprintf(real, sizeof real, "%s", path);
@@ -3092,6 +3252,13 @@ static void dir_load(App *a, const char *path)
     }
     apply_post_xfer_selection(a);
     a->dirty = 1;
+}
+
+static void dir_load(App *a, const char *path)
+{
+    double _p0 = mono_sec();
+    dir_load_body(a, path);
+    prof_add(PROF_DIRLOAD, mono_sec() - _p0);
 }
 
 static void hist_push(App *a, const char *path)
@@ -7068,8 +7235,8 @@ static void icon_open_folder_draw(App *a, cairo_t *cr, Entry *e,
     (void)a;
 }
 
-static void icon_draw_entry(App *a, cairo_t *cr, Entry *e,
-                            double size, double x, double y, int big)
+static void icon_draw_entry_body(App *a, cairo_t *cr, Entry *e,
+                                 double size, double x, double y, int big)
 {
     double open = e->is_dir ? dnd_folder_open_amount(a, e->path) : 0.0;
     if (open > 0.0) {
@@ -7084,6 +7251,14 @@ static void icon_draw_entry(App *a, cairo_t *cr, Entry *e,
     }
     if (big) icon_draw_big(a, cr, e->icon, size, x, y);
     else icon_draw(a, cr, e->icon, size, x, y);
+}
+
+static void icon_draw_entry(App *a, cairo_t *cr, Entry *e,
+                            double size, double x, double y, int big)
+{
+    double _p0 = mono_sec();
+    icon_draw_entry_body(a, cr, e, size, x, y, big);
+    prof_add(PROF_ICON_DRAW, mono_sec() - _p0);
 }
 
 static void draw_toolbar(App *a, cairo_t *cr)
@@ -8500,7 +8675,9 @@ static int app_draw(App *a)
     /* The background gradient is fully opaque, so it doubles as the clear:
      * no separate SOURCE fill. Cached by size (see bg_gradient_paint). */
     cairo_t *cr = cairo_create(surf);
+    double _p0 = mono_sec();
     bg_gradient_paint(cr);
+    prof_add(PROF_BG, mono_sec() - _p0);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, a->scale, a->scale);
 
@@ -8508,22 +8685,37 @@ static int app_draw(App *a)
     a->thumb_frame++;
     a->thumb_queued_this_frame = 0;
 
+    _p0 = mono_sec();
     glow_ensure();
     glow_paint(cr, g_ambient_glow,
                SIDEBAR_W + (a->WIN_W - SIDEBAR_W) * 0.62, 120.0, 520.0);
+    prof_add(PROF_GLOW, mono_sec() - _p0);
 
+    _p0 = mono_sec();
     draw_toolbar(a, cr);
+    prof_add(PROF_TOOLBAR, mono_sec() - _p0);
+    _p0 = mono_sec();
     draw_sidebar(a, cr);
+    prof_add(PROF_SIDEBAR, mono_sec() - _p0);
+    _p0 = mono_sec();
     draw_files(a, cr);
+    prof_add(PROF_FILES, mono_sec() - _p0);
+    _p0 = mono_sec();
     draw_scrollbar(a, cr);
+    prof_add(PROF_SCROLL, mono_sec() - _p0);
+    _p0 = mono_sec();
     draw_status(a, cr);
+    prof_add(PROF_STATUS, mono_sec() - _p0);
     if (a->dialog.type == 5) {
         double ox, oy;
         default_dialog_origin(a, &ox, &oy);
+        _p0 = mono_sec();
         draw_dialog_content(a, cr, ox, oy);
+        prof_add(PROF_DIALOG, mono_sec() - _p0);
     }
 
     cairo_destroy(cr);
+    _p0 = mono_sec();
     cairo_surface_flush(surf);
     cairo_surface_destroy(surf);
     if (wl_surface_get_version(a->surface) >= 3)
@@ -8534,6 +8726,7 @@ static int app_draw(App *a)
     request_frame_app(a);
     wl_surface_commit(a->surface);
     b->busy = 1;
+    prof_add(PROF_FLUSH, mono_sec() - _p0);
     return 1;
 }
 
@@ -12704,6 +12897,65 @@ int main(int argc, char **argv)
     drive_refresh(&app);
     app.dirty = 1;
 
+    /* TEMP PROF: offscreen repeat-draw benchmark (JT_BENCH=<iterations>). */
+    {
+        const char *bench = getenv("JT_BENCH");
+        int iters = bench ? atoi(bench) : 0;
+        if (iters > 0) {
+            int bw = (int)lround(app.WIN_W * app.scale);
+            int bh = (int)lround(app.WIN_H * app.scale);
+            cairo_surface_t *bs = cairo_image_surface_create(
+                CAIRO_FORMAT_ARGB32, bw, bh);
+            cairo_t *bcr = cairo_create(bs);
+            for (int i = 0; i < iters; i++) {
+                double _p0 = mono_sec();
+                cairo_save(bcr);
+                bg_gradient_paint(bcr);
+                prof_add(PROF_BG, mono_sec() - _p0); _p0 = mono_sec();
+                cairo_set_operator(bcr, CAIRO_OPERATOR_OVER);
+                cairo_scale(bcr, app.scale, app.scale);
+                app.thumb_frame++;
+                app.thumb_queued_this_frame = 0;
+                glow_ensure();
+                glow_paint(bcr, g_ambient_glow,
+                           SIDEBAR_W + (app.WIN_W - SIDEBAR_W) * 0.62,
+                           120.0, 520.0);
+                prof_add(PROF_GLOW, mono_sec() - _p0); _p0 = mono_sec();
+                draw_toolbar(&app, bcr);
+                prof_add(PROF_TOOLBAR, mono_sec() - _p0); _p0 = mono_sec();
+                draw_sidebar(&app, bcr);
+                prof_add(PROF_SIDEBAR, mono_sec() - _p0); _p0 = mono_sec();
+                draw_files(&app, bcr);
+                prof_add(PROF_FILES, mono_sec() - _p0); _p0 = mono_sec();
+                draw_scrollbar(&app, bcr);
+                prof_add(PROF_SCROLL, mono_sec() - _p0); _p0 = mono_sec();
+                draw_status(&app, bcr);
+                prof_add(PROF_STATUS, mono_sec() - _p0);
+                cairo_restore(bcr);
+                prof_add(PROF_DRAW, mono_sec() - _p0);
+            }
+            cairo_surface_flush(bs);
+            unsigned long long ph = 1469598103934665603ULL;
+            {
+                unsigned char *px = cairo_image_surface_get_data(bs);
+                int bstride = cairo_image_surface_get_stride(bs);
+                for (int yy = 0; yy < bh; yy++)
+                    for (int xx = 0; xx < bstride; xx++) {
+                        ph ^= px[(size_t)yy * bstride + xx];
+                        ph *= 1099511628211ULL;
+                    }
+            }
+            fprintf(stderr, "BENCH HASH view=%d %016llx\n", app.view, ph);
+            if (getenv("JT_BENCH_PNG"))
+                cairo_surface_write_to_png(bs, getenv("JT_BENCH_PNG"));
+            cairo_destroy(bcr);
+            cairo_surface_destroy(bs);
+            prof_report();
+            app_cleanup(&app);
+            return 0;
+        }
+    }
+
     double next_drive_poll = mono_sec() + 15.0;
     double next_accent_poll = mono_sec() + 1.0;
     int animating = 0;
@@ -12755,7 +13007,10 @@ int main(int argc, char **argv)
         if (app.dirty) {
             /* Only clear the bit after a real paint; a failed draw must not
              * silently drop the update. */
-            if (app_draw(&app)) app.dirty = 0;
+            double _p0 = mono_sec();
+            int drew = app_draw(&app);
+            prof_add(PROF_DRAW, mono_sec() - _p0);
+            if (drew) app.dirty = 0;
         }
         menu_draw_tree(&app, app.menu);
         if (app.xfer.active) xfer_draw(&app);
@@ -12764,5 +13019,6 @@ int main(int argc, char **argv)
 
     state_save(&app);
     app_cleanup(&app);
+    prof_report();
     return 0;
 }
