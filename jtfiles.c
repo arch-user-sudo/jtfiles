@@ -1849,8 +1849,8 @@ typedef struct {
     time_t sort_mtime;
     char icon[64];
     char type[48];
-    /* Folder item counts are computed on demand, not during dir_load().
-     * 0 = unknown, 1 = counted (e->size holds the count),
+    /* Folder content sizes are computed on demand, not during dir_load().
+     * 0 = unknown, 1 = measured (e->size holds the recursive byte size),
      * 2 = unavailable, 3 = queued on the worker. */
     unsigned char count_state;
 } Entry;
@@ -2290,7 +2290,7 @@ struct App {
     int n_icons;
     unsigned long long icon_clock;
 
-    /* Folder item counts, filled lazily from the details column/properties. */
+    /* Folder content sizes, filled lazily from the details column/properties. */
     struct {
         char path[PATH_MAX];
         time_t mtime;
@@ -3024,9 +3024,9 @@ static void status_set(App *a, const char *fmt, ...)
     a->dirty = 1;
 }
 
-/* Folder counts used to be computed for every subfolder inside dir_load(),
+/* Folder sizes used to be computed for every subfolder inside dir_load(),
  * which turned a single navigation into hundreds of readdir() calls. Now a
- * count is only produced when the details column (or Properties) asks for it,
+ * size is only produced when the details column (or Properties) asks for it,
  * and is cached by path+mtime so back/forward navigation stays cheap. */
 static void count_cache_lookup(App *a, Entry *e)
 {
@@ -3202,9 +3202,9 @@ static void dir_load(App *a, const char *path)
         a->n_ents++;
     }
     closedir(d);
-    /* Sorting by size compares e->size, which for folders is the item count.
-     * Ask the worker for those counts up front (never on the UI thread) so the
-     * initial order is close to the final one. */
+    /* Sorting by size compares e->size, which for folders is the recursive
+     * content size. Ask the worker for those sizes up front (never on the UI
+     * thread) so the initial order is close to the final one. */
     if (a->sort_by == SORT_SIZE) {
         int queued = 0;
         for (int i = 0; i < a->n_ents && queued < THUMB_QUEUE_MAX / 2; i++) {
@@ -6684,7 +6684,7 @@ typedef struct ThumbReq {
     off_t size;
     int px;
     unsigned gen;
-    int kind;               /* 0 thumbnail, 1 folder item count */
+    int kind;               /* 0 thumbnail, 1 folder content size */
 } ThumbReq;
 
 typedef struct ThumbRes {
@@ -6695,7 +6695,7 @@ typedef struct ThumbRes {
     int px;
     unsigned gen;
     int kind;
-    int count;
+    off_t count;
     int state;
     cairo_surface_t *sf;
 } ThumbRes;
@@ -6827,6 +6827,64 @@ static int worker_submit_count(const char *path, time_t mtime)
     return worker_submit_make(path, mtime, 0, 0, 0, 1);
 }
 
+/* Recursive size of a folder's contents in bytes, for the details column.
+ * The walk is iterative and lstats every child, so symlinks are never
+ * followed (a link back to a parent cannot loop it) and an unreadable
+ * subfolder is skipped instead of failing the whole measurement. Returns
+ * -1 when the top folder itself cannot be read. */
+static off_t dir_recursive_size(const char *root)
+{
+    DIR *top = opendir(root);
+    if (!top) return -1;
+    closedir(top);
+
+    off_t total = 0;
+    char **stack = NULL;
+    size_t n = 0, cap = 0;
+    char *root_copy = strdup(root);
+    if (root_copy) {
+        stack = malloc(sizeof *stack);
+        if (stack) {
+            stack[n++] = root_copy;
+            cap = 1;
+        } else {
+            free(root_copy);
+        }
+    }
+    while (n > 0) {
+        char *dir = stack[--n];
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+                    continue;
+                char child[PATH_MAX];
+                path_join(child, sizeof child, dir, de->d_name);
+                struct stat st;
+                if (lstat(child, &st) != 0) continue;
+                if (S_ISREG(st.st_mode)) {
+                    total += st.st_size;
+                } else if (S_ISDIR(st.st_mode)) {
+                    if (n == cap) {
+                        size_t ncap = cap ? cap * 2 : 16;
+                        char **grown = realloc(stack, ncap * sizeof *grown);
+                        if (!grown) continue; /* keep measuring what fits */
+                        stack = grown;
+                        cap = ncap;
+                    }
+                    char *copy = strdup(child);
+                    if (copy) stack[n++] = copy;
+                }
+            }
+            closedir(d);
+        }
+        free(dir);
+    }
+    free(stack);
+    return total;
+}
+
 static void *thumb_worker(void *unused)
 {
     (void)unused;
@@ -6843,15 +6901,15 @@ static void *thumb_worker(void *unused)
         pthread_mutex_unlock(&thumb_mu);
 
         cairo_surface_t *sf = NULL;
-        int count = 0, state = 0;
+        off_t count = 0;
+        int state = 0;
         if (r->kind == 1) {
-            DIR *sd = opendir(r->path);
-            if (sd) {
-                while (count < 9999 && readdir(sd)) count++;
-                closedir(sd);
-                state = 1;
-            } else {
+            count = dir_recursive_size(r->path);
+            if (count < 0) {
+                count = 0;
                 state = 2;
+            } else {
+                state = 1;
             }
         } else if (atomic_load_explicit(&g_thumb_gen,
                                         memory_order_relaxed) == r->gen) {
