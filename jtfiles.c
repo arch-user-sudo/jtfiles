@@ -130,6 +130,12 @@ static char g_font_family[128] = FONT_FAMILY_DEFAULT;
  * thumbnails and fallback icons alternate every repaint. */
 #define THUMB_NEW_PER_FRAME 4
 #define COUNT_CACHE_MAX 64
+/* Folder-size measuring runs on its own workers (see the size subsystem). */
+#define SIZE_QUEUE_MAX 256
+#define SIZE_WORKERS 3
+#define SIZE_PARTIAL_SEC 0.2
+#define SIZE_SORT_PREQUEUE 16
+#define SIZE_DEBOUNCE_SEC 0.12
 
 #define C_BG        0x030303
 #define C_BG_TOP    0x070708
@@ -1843,6 +1849,7 @@ typedef struct {
     mode_t mode;
     off_t size;
     time_t mtime;
+    long mtime_ns;
     /* mtime used for date sorting.  A folder that receives a drop keeps its
      * pre-drop value here so it does not jump to the top when its real mtime
      * changes. */
@@ -1851,8 +1858,12 @@ typedef struct {
     char type[48];
     /* Folder content sizes are computed on demand, not during dir_load().
      * 0 = unknown, 1 = measured (e->size holds the recursive byte size),
-     * 2 = unavailable, 3 = queued on the worker. */
+     * 2 = unavailable, 3 = queued on the worker, 4 = measuring with a
+     * partial e->size. */
     unsigned char count_state;
+    /* First paint that asked for the folder size; a row has to stay on
+     * screen briefly before a walk is queued for it. */
+    double size_seen_at;
 } Entry;
 
 typedef struct {
@@ -2294,6 +2305,7 @@ struct App {
     struct {
         char path[PATH_MAX];
         time_t mtime;
+        long mtime_ns;
         long long count;
         unsigned char state;
         unsigned long long used;
@@ -2305,6 +2317,9 @@ struct App {
     unsigned long long thumb_clock;
     unsigned long long thumb_frame;
     int thumb_queued_this_frame;
+    /* Set when a painted row is waiting out the size-request debounce, so
+     * the main loop keeps painting until the request is queued. */
+    int size_probe;
 
     cairo_t *measure;
     cairo_surface_t *measure_surf;
@@ -2340,8 +2355,12 @@ static App *g_app_signal;
 /* Bumped on every directory change so in-flight thumbnail work from the old
  * folder is discarded instead of painting a stale frame. */
 static atomic_uint g_thumb_gen;
+/* Same idea for the folder-size walks, which are much longer and must stop
+ * as soon as the listing they belong to is gone. */
+static atomic_uint g_size_gen;
 
-static int worker_submit_count(const char *path, time_t mtime);
+static int size_submit(const char *path, time_t mtime, long mtime_ns,
+                       unsigned gen);
 static void watch_update(App *a, const char *path);
 static void dir_load(App *a, const char *path);
 static void search_rebuild(App *a, int reset);
@@ -3032,6 +3051,7 @@ static void count_cache_lookup(App *a, Entry *e)
 {
     for (int i = 0; i < a->n_counts; i++)
         if (a->counts[i].state && a->counts[i].mtime == e->mtime &&
+            a->counts[i].mtime_ns == e->mtime_ns &&
             !strcmp(a->counts[i].path, e->path)) {
             e->size = a->counts[i].count;
             e->count_state = a->counts[i].state;
@@ -3042,6 +3062,9 @@ static void count_cache_lookup(App *a, Entry *e)
 
 static void count_cache_store(App *a, const Entry *e)
 {
+    /* Partial totals are useful on screen but must never be cached: the
+     * next lookup has to keep asking until the walk is complete. */
+    if (e->count_state != 1 && e->count_state != 2) return;
     int slot;
     if (a->n_counts < COUNT_CACHE_MAX) {
         slot = a->n_counts++;
@@ -3052,6 +3075,7 @@ static void count_cache_store(App *a, const Entry *e)
     }
     snprintf(a->counts[slot].path, sizeof a->counts[slot].path, "%s", e->path);
     a->counts[slot].mtime = e->mtime;
+    a->counts[slot].mtime_ns = e->mtime_ns;
     a->counts[slot].count = e->size;
     a->counts[slot].state = e->count_state;
     a->counts[slot].used = ++a->count_clock;
@@ -3062,18 +3086,35 @@ static void entry_count(App *a, Entry *e)
     if (!e->is_dir || e->count_state) return;
     count_cache_lookup(a, e);
     if (e->count_state) return;
+    /* Debounce: a row only queues a walk after it stayed on screen for a
+     * moment, so flicking through a folder does not start dozens of walks.
+     * size_probe keeps the main loop painting until the delay expires. */
+    double now = mono_sec();
+    if (e->size_seen_at == 0.0 || now - e->size_seen_at < SIZE_DEBOUNCE_SEC) {
+        if (e->size_seen_at == 0.0) e->size_seen_at = now;
+        a->size_probe = 1;
+        return;
+    }
+    unsigned gen = atomic_load_explicit(&g_size_gen, memory_order_relaxed);
     e->count_state = 3;
-    if (!worker_submit_count(e->path, e->mtime)) e->count_state = 0;
+    if (!size_submit(e->path, e->mtime, e->mtime_ns, gen)) {
+        e->count_state = 0;
+        a->size_probe = 1;
+    }
 }
 
 static void entry_size_text(App *a, Entry *e, char *out, size_t n)
 {
     if (e->is_dir) {
         entry_count(a, e);
-        if (e->count_state != 1) {
-            snprintf(out, n, e->count_state == 2 ? "?" : "...");
-        } else {
+        if (e->count_state == 1) {
             fmt_size(out, n, e->size);
+        } else if (e->count_state == 4) {
+            char sz[32];
+            fmt_size(sz, sizeof sz, e->size);
+            snprintf(out, n, "~%s", sz);
+        } else {
+            snprintf(out, n, e->count_state == 2 ? "?" : "...");
         }
         return;
     }
@@ -3161,6 +3202,7 @@ static void dir_load(App *a, const char *path)
     watch_update(a, real);
     /* Any thumbnail rendering still in flight belongs to the old folder. */
     atomic_fetch_add_explicit(&g_thumb_gen, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_size_gen, 1, memory_order_relaxed);
     for (int i = 0; i < THUMB_CACHE_MAX; i++)
         if (a->thumbs[i].state == 1) a->thumbs[i].state = 0;
     a->n_ents = 0;
@@ -3186,6 +3228,7 @@ static void dir_load(App *a, const char *path)
             e->mode = st.st_mode;
             e->size = st.st_size;
             e->mtime = st.st_mtime;
+            e->mtime_ns = st.st_mtim.tv_nsec;
             e->sort_mtime = st.st_mtime;
             e->is_link = S_ISLNK(st.st_mode);
             e->is_dir = S_ISDIR(st.st_mode);
@@ -3203,15 +3246,17 @@ static void dir_load(App *a, const char *path)
     }
     closedir(d);
     /* Sorting by size compares e->size, which for folders is the recursive
-     * content size. Ask the worker for those sizes up front (never on the UI
-     * thread) so the initial order is close to the final one. */
-    if (a->sort_by == SORT_SIZE) {
+     * content size. In the details view the painted rows request those sizes
+     * themselves, so only non-details views need them queued up front, and a
+     * handful is enough to keep the order close to the final one. */
+    if (a->sort_by == SORT_SIZE && a->view != VIEW_DETAILS) {
         int queued = 0;
-        for (int i = 0; i < a->n_ents && queued < THUMB_QUEUE_MAX / 2; i++) {
+        unsigned gen = atomic_load_explicit(&g_size_gen, memory_order_relaxed);
+        for (int i = 0; i < a->n_ents && queued < SIZE_SORT_PREQUEUE; i++) {
             Entry *e = &ents[i];
             if (!e->is_dir || e->count_state) continue;
             e->count_state = 3;
-            if (worker_submit_count(e->path, e->mtime)) queued++;
+            if (size_submit(e->path, e->mtime, e->mtime_ns, gen)) queued++;
             else e->count_state = 0;
         }
     }
@@ -3496,6 +3541,7 @@ static void sr_walk(SearchScan *s, const char *dir, int depth, int *visited)
         e->mode = st.st_mode;
         e->size = st.st_size;
         e->mtime = st.st_mtime;
+        e->mtime_ns = st.st_mtim.tv_nsec;
         e->sort_mtime = st.st_mtime;
         e->is_dir = is_dir;
         e->is_link = is_link;
@@ -6326,7 +6372,14 @@ static void action_activate(App *a, int id)
         do_rename(a, p);
         break;
     }
-    case A_REFRESH: drive_refresh(a); a->sort_fix_valid = 0; dir_load(a, a->cwd); break;
+    case A_REFRESH:
+        drive_refresh(a);
+        a->sort_fix_valid = 0;
+        /* Deep changes do not bump the top folder's mtime, so a manual
+         * refresh must not trust cached folder sizes. */
+        a->n_counts = 0;
+        dir_load(a, a->cwd);
+        break;
     case A_PASTE:
     case A_PASTE_INTO: {
         int cut = 0;
@@ -6684,19 +6737,19 @@ typedef struct ThumbReq {
     off_t size;
     int px;
     unsigned gen;
-    int kind;               /* 0 thumbnail, 1 folder content size */
 } ThumbReq;
 
 typedef struct ThumbRes {
     struct ThumbRes *next;
     char path[PATH_MAX];
     time_t mtime;
+    long mtime_ns;          /* folder-size results only */
     off_t size;
     int px;
     unsigned gen;
-    int kind;
+    int kind;               /* 0 thumbnail, 1 folder content size */
     off_t count;
-    int state;
+    int state;              /* size results: 1 final, 2 unavailable, 4 partial */
     cairo_surface_t *sf;
 } ThumbRes;
 
@@ -6802,8 +6855,8 @@ static int worker_submit(ThumbReq *r)
     return 1;
 }
 
-static int worker_submit_make(const char *path, time_t mtime, off_t size,
-                              int px, unsigned gen, int kind)
+static int thumb_submit(const char *path, time_t mtime, off_t size,
+                        int px, unsigned gen)
 {
     ThumbReq *r = calloc(1, sizeof *r);
     if (!r) return 0;
@@ -6812,77 +6865,422 @@ static int worker_submit_make(const char *path, time_t mtime, off_t size,
     r->size = size;
     r->px = px;
     r->gen = gen;
-    r->kind = kind;
     return worker_submit(r);
 }
 
-static int thumb_submit(const char *path, time_t mtime, off_t size,
-                        int px, unsigned gen)
+/* ------------------------------------------------------------------ */
+/*  Folder content sizes                                              */
+/* ------------------------------------------------------------------ */
+
+/* Sizes are measured on a pool of their own so a multi-second walk can
+ * never starve thumbnail rendering.  The requested folder is split into one
+ * job per top-level subfolder, jobs report into a shared aggregate, and the
+ * aggregate posts throttled partial totals.  Every stage checks the
+ * navigation generation, so leaving the folder cancels the work. */
+typedef struct SizeAgg SizeAgg;
+typedef struct SizeJob SizeJob;
+
+struct SizeAgg {
+    SizeAgg *next;
+    char root[PATH_MAX];
+    time_t mtime;
+    long mtime_ns;
+    unsigned gen;
+    int pending;            /* jobs still reporting into this aggregate */
+    int cancelled;
+    off_t total;
+    double posted_at;
+};
+
+struct SizeJob {
+    SizeJob *next;
+    char path[PATH_MAX];
+    time_t mtime;
+    long mtime_ns;
+    unsigned gen;
+    SizeAgg *agg;           /* NULL for the job that owns the root folder */
+};
+
+static pthread_mutex_t size_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t size_cv = PTHREAD_COND_INITIALIZER;
+static SizeJob *size_q_head, *size_q_tail;
+static int size_q_len, size_stop, size_started;
+static pthread_t size_tid[SIZE_WORKERS];
+static SizeAgg *size_aggs;
+
+static int size_gen_ok(unsigned gen)
 {
-    return worker_submit_make(path, mtime, size, px, gen, 0);
+    return atomic_load_explicit(&g_size_gen, memory_order_relaxed) == gen;
 }
 
-static int worker_submit_count(const char *path, time_t mtime)
+static int size_stack_push(char ***stack, size_t *n, size_t *cap,
+                           const char *path)
 {
-    return worker_submit_make(path, mtime, 0, 0, 0, 1);
+    if (*n == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 32;
+        char **grown = realloc(*stack, ncap * sizeof **stack);
+        if (!grown) return 0;
+        *stack = grown;
+        *cap = ncap;
+    }
+    char *copy = strdup(path);
+    if (!copy) return 0;
+    (*stack)[(*n)++] = copy;
+    return 1;
 }
 
-/* Recursive size of a folder's contents in bytes, for the details column.
- * The walk is iterative and lstats every child, so symlinks are never
- * followed (a link back to a parent cannot loop it) and an unreadable
- * subfolder is skipped instead of failing the whole measurement. Returns
- * -1 when the top folder itself cannot be read. */
-static off_t dir_recursive_size(const char *root)
+static void size_result_post(const char *path, time_t mtime, long mtime_ns,
+                             int state, off_t total, unsigned gen)
 {
-    DIR *top = opendir(root);
-    if (!top) return -1;
-    closedir(top);
+    ThumbRes *res = calloc(1, sizeof *res);
+    if (!res) return;
+    snprintf(res->path, sizeof res->path, "%s", path);
+    res->mtime = mtime;
+    res->mtime_ns = mtime_ns;
+    res->gen = gen;
+    res->kind = 1;
+    res->count = total;
+    res->state = state;
+    pthread_mutex_lock(&thumb_mu);
+    res->next = NULL;
+    if (thumb_res_tail) thumb_res_tail->next = res;
+    else thumb_res_head = res;
+    thumb_res_tail = res;
+    unsigned char byte = 1;
+    if (thumb_wake[1] >= 0) (void)!write(thumb_wake[1], &byte, 1);
+    pthread_mutex_unlock(&thumb_mu);
+}
 
-    off_t total = 0;
+/* Add measured bytes to an aggregate and post a throttled partial total. */
+static void size_agg_add(SizeAgg *agg, off_t delta)
+{
+    if (!agg || delta <= 0) return;
+    char root[PATH_MAX];
+    time_t mtime = 0;
+    long mtime_ns = 0;
+    off_t shown = 0;
+    unsigned gen = 0;
+    int post = 0;
+
+    pthread_mutex_lock(&size_mu);
+    agg->total += delta;
+    double now = mono_sec();
+    if (!agg->cancelled && agg->pending > 0 && agg->total > 0 &&
+        now - agg->posted_at >= SIZE_PARTIAL_SEC) {
+        agg->posted_at = now;
+        snprintf(root, sizeof root, "%s", agg->root);
+        mtime = agg->mtime;
+        mtime_ns = agg->mtime_ns;
+        shown = agg->total;
+        gen = agg->gen;
+        post = 1;
+    }
+    pthread_mutex_unlock(&size_mu);
+    if (post) size_result_post(root, mtime, mtime_ns, 4, shown, gen);
+}
+
+/* Sum regular-file sizes below root.  Directories are opened one at a time
+ * and their entries are stat'ed with fstatat(), so a deep path is resolved
+ * once per folder instead of once per file; d_type skips the stat entirely
+ * for symlinks and special files.  Sets *cancelled when the navigation
+ * generation moved on. */
+static off_t size_walk(const char *root, unsigned gen, SizeAgg *agg,
+                       int *cancelled)
+{
+    off_t total = 0, reported = 0;
     char **stack = NULL;
     size_t n = 0, cap = 0;
-    char *root_copy = strdup(root);
-    if (root_copy) {
-        stack = malloc(sizeof *stack);
-        if (stack) {
-            stack[n++] = root_copy;
-            cap = 1;
-        } else {
-            free(root_copy);
-        }
-    }
+    unsigned ticks = 0;
+    double last = mono_sec();
+
+    *cancelled = 0;
+    if (!size_stack_push(&stack, &n, &cap, root)) return 0;
     while (n > 0) {
+        if (!size_gen_ok(gen)) { *cancelled = 1; break; }
         char *dir = stack[--n];
-        DIR *d = opendir(dir);
-        if (d) {
-            struct dirent *de;
-            while ((de = readdir(d)) != NULL) {
-                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
-                    continue;
-                char child[PATH_MAX];
-                path_join(child, sizeof child, dir, de->d_name);
-                struct stat st;
-                if (lstat(child, &st) != 0) continue;
-                if (S_ISREG(st.st_mode)) {
-                    total += st.st_size;
-                } else if (S_ISDIR(st.st_mode)) {
-                    if (n == cap) {
-                        size_t ncap = cap ? cap * 2 : 16;
-                        char **grown = realloc(stack, ncap * sizeof *grown);
-                        if (!grown) continue; /* keep measuring what fits */
-                        stack = grown;
-                        cap = ncap;
+        int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            DIR *d = fdopendir(dfd);
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)) != NULL) {
+                    if (de->d_name[0] == '.' &&
+                        (!de->d_name[1] ||
+                         (de->d_name[1] == '.' && !de->d_name[2])))
+                        continue;
+                    if ((++ticks & 511) == 0) {
+                        if (!size_gen_ok(gen)) { *cancelled = 1; break; }
+                        double now = mono_sec();
+                        if (now - last >= SIZE_PARTIAL_SEC) {
+                            last = now;
+                            size_agg_add(agg, total - reported);
+                            reported = total;
+                        }
                     }
-                    char *copy = strdup(child);
-                    if (copy) stack[n++] = copy;
+                    size_t dl = strlen(dir), nl = strlen(de->d_name);
+                    if (dl + 1 + nl >= PATH_MAX) continue;
+                    char child[PATH_MAX];
+                    path_join(child, sizeof child, dir, de->d_name);
+                    if (de->d_type == DT_DIR) {
+                        size_stack_push(&stack, &n, &cap, child);
+                        continue;
+                    }
+                    if (de->d_type != DT_REG && de->d_type != DT_UNKNOWN)
+                        continue;
+                    struct stat st;
+                    if (fstatat(dirfd(d), de->d_name, &st,
+                                AT_SYMLINK_NOFOLLOW) != 0)
+                        continue;
+                    if (S_ISREG(st.st_mode)) total += st.st_size;
+                    else if (S_ISDIR(st.st_mode))
+                        size_stack_push(&stack, &n, &cap, child);
                 }
+                closedir(d);
+            } else {
+                close(dfd);
             }
-            closedir(d);
         }
         free(dir);
     }
+    while (n > 0) free(stack[--n]);
     free(stack);
+    if (!*cancelled) size_agg_add(agg, total - reported);
     return total;
+}
+
+static int size_enqueue_child(SizeAgg *agg, const char *path, unsigned gen)
+{
+    SizeJob *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    snprintf(j->path, sizeof j->path, "%s", path);
+    j->gen = gen;
+    j->agg = agg;
+    pthread_mutex_lock(&size_mu);
+    if (size_stop || size_q_len >= SIZE_QUEUE_MAX) {
+        pthread_mutex_unlock(&size_mu);
+        free(j);
+        return 0;
+    }
+    agg->pending++;
+    j->next = size_q_head;
+    size_q_head = j;
+    if (!size_q_tail) size_q_tail = j;
+    size_q_len++;
+    pthread_cond_signal(&size_cv);
+    pthread_mutex_unlock(&size_mu);
+    return 1;
+}
+
+/* Account for one finished job.  The aggregate is freed by the last job and
+ * only posts a final result if it was neither cancelled nor superseded. */
+static void size_job_report(SizeJob *job, int cancelled)
+{
+    SizeAgg *agg = job->agg;
+    char root[PATH_MAX] = { 0 };
+    time_t mtime = 0;
+    long mtime_ns = 0;
+    off_t total = 0;
+    unsigned gen = 0;
+    int final = 0;
+
+    pthread_mutex_lock(&size_mu);
+    if (agg) {
+        if (cancelled) agg->cancelled = 1;
+        agg->pending--;
+        if (agg->pending == 0) {
+            if (!agg->cancelled && size_gen_ok(agg->gen)) {
+                snprintf(root, sizeof root, "%s", agg->root);
+                mtime = agg->mtime;
+                mtime_ns = agg->mtime_ns;
+                total = agg->total;
+                gen = agg->gen;
+                final = 1;
+            }
+            SizeAgg **pp = &size_aggs;
+            while (*pp && *pp != agg) pp = &(*pp)->next;
+            if (*pp) *pp = agg->next;
+            free(agg);
+        }
+    }
+    pthread_mutex_unlock(&size_mu);
+    if (final) size_result_post(root, mtime, mtime_ns, 1, total, gen);
+    free(job);
+}
+
+/* First job for a folder: read its top level, sum the files directly inside
+ * it and hand every subfolder to the pool so the tree is measured in
+ * parallel. */
+static void size_root_job(SizeJob *job)
+{
+    int dfd = open(job->path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        if (size_gen_ok(job->gen))
+            size_result_post(job->path, job->mtime, job->mtime_ns, 2, 0,
+                             job->gen);
+        free(job);
+        return;
+    }
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        if (size_gen_ok(job->gen))
+            size_result_post(job->path, job->mtime, job->mtime_ns, 2, 0,
+                             job->gen);
+        free(job);
+        return;
+    }
+    SizeAgg *agg = calloc(1, sizeof *agg);
+    if (!agg) {
+        closedir(d);
+        int cancelled = 0;
+        off_t total = size_walk(job->path, job->gen, NULL, &cancelled);
+        if (!cancelled && size_gen_ok(job->gen))
+            size_result_post(job->path, job->mtime, job->mtime_ns, 1, total,
+                             job->gen);
+        free(job);
+        return;
+    }
+    snprintf(agg->root, sizeof agg->root, "%s", job->path);
+    agg->mtime = job->mtime;
+    agg->mtime_ns = job->mtime_ns;
+    agg->gen = job->gen;
+    agg->pending = 1;       /* this job still owes its own report */
+    agg->posted_at = mono_sec();
+    pthread_mutex_lock(&size_mu);
+    agg->next = size_aggs;
+    size_aggs = agg;
+    pthread_mutex_unlock(&size_mu);
+
+    off_t direct = 0;
+    int cancelled = 0;
+    unsigned ticks = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.' &&
+            (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2])))
+            continue;
+        if ((++ticks & 511) == 0 && !size_gen_ok(job->gen)) {
+            cancelled = 1;
+            break;
+        }
+        size_t pl = strlen(job->path), nl = strlen(de->d_name);
+        if (pl + 1 + nl >= PATH_MAX) continue;
+        char child[PATH_MAX];
+        path_join(child, sizeof child, job->path, de->d_name);
+        if (de->d_type == DT_DIR) {
+            if (!size_enqueue_child(agg, child, job->gen)) {
+                int sub_cancelled = 0;
+                size_walk(child, job->gen, agg, &sub_cancelled);
+                if (sub_cancelled) cancelled = 1;
+            }
+            continue;
+        }
+        if (de->d_type != DT_REG && de->d_type != DT_UNKNOWN)
+            continue;
+        struct stat st;
+        if (fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISREG(st.st_mode)) direct += st.st_size;
+        else if (S_ISDIR(st.st_mode)) {
+            if (!size_enqueue_child(agg, child, job->gen)) {
+                int sub_cancelled = 0;
+                size_walk(child, job->gen, agg, &sub_cancelled);
+                if (sub_cancelled) cancelled = 1;
+            }
+        }
+    }
+    closedir(d);
+    size_agg_add(agg, direct);
+    job->agg = agg;
+    size_job_report(job, cancelled);
+}
+
+static void *size_worker(void *unused)
+{
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&size_mu);
+        while (!size_q_head && !size_stop)
+            pthread_cond_wait(&size_cv, &size_mu);
+        if (!size_q_head) { pthread_mutex_unlock(&size_mu); break; }
+        SizeJob *job = size_q_head;
+        size_q_head = job->next;
+        if (!size_q_head) size_q_tail = NULL;
+        size_q_len--;
+        int stopping = size_stop;
+        pthread_mutex_unlock(&size_mu);
+
+        if (stopping || !size_gen_ok(job->gen)) {
+            size_job_report(job, 1);
+        } else if (job->agg) {
+            int cancelled = 0;
+            size_walk(job->path, job->gen, job->agg, &cancelled);
+            size_job_report(job, cancelled);
+        } else {
+            size_root_job(job);
+        }
+    }
+    return NULL;
+}
+
+static int size_submit(const char *path, time_t mtime, long mtime_ns,
+                       unsigned gen)
+{
+    if (!size_started) return 0;
+    SizeJob *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    snprintf(j->path, sizeof j->path, "%s", path);
+    j->mtime = mtime;
+    j->mtime_ns = mtime_ns;
+    j->gen = gen;
+    pthread_mutex_lock(&size_mu);
+    if (size_stop || size_q_len >= SIZE_QUEUE_MAX) {
+        pthread_mutex_unlock(&size_mu);
+        free(j);
+        return 0;
+    }
+    j->next = size_q_head;
+    size_q_head = j;
+    if (!size_q_tail) size_q_tail = j;
+    size_q_len++;
+    pthread_cond_signal(&size_cv);
+    pthread_mutex_unlock(&size_mu);
+    return 1;
+}
+
+static void size_start(void)
+{
+    for (unsigned i = 0; i < sizeof size_tid / sizeof size_tid[0]; i++)
+        if (pthread_create(&size_tid[i], NULL, size_worker, NULL) == 0)
+            size_started++;
+}
+
+static void size_stop_workers(void)
+{
+    if (!size_started) return;
+    pthread_mutex_lock(&size_mu);
+    size_stop = 1;
+    pthread_cond_broadcast(&size_cv);
+    pthread_mutex_unlock(&size_mu);
+    atomic_fetch_add_explicit(&g_size_gen, 1, memory_order_relaxed);
+    for (int i = 0; i < size_started; i++)
+        pthread_join(size_tid[i], NULL);
+    size_started = 0;
+
+    pthread_mutex_lock(&size_mu);
+    while (size_q_head) {
+        SizeJob *j = size_q_head;
+        size_q_head = j->next;
+        free(j);
+    }
+    size_q_tail = NULL;
+    size_q_len = 0;
+    while (size_aggs) {
+        SizeAgg *agg = size_aggs;
+        size_aggs = agg->next;
+        free(agg);
+    }
+    pthread_mutex_unlock(&size_mu);
 }
 
 static void *thumb_worker(void *unused)
@@ -6901,18 +7299,8 @@ static void *thumb_worker(void *unused)
         pthread_mutex_unlock(&thumb_mu);
 
         cairo_surface_t *sf = NULL;
-        off_t count = 0;
-        int state = 0;
-        if (r->kind == 1) {
-            count = dir_recursive_size(r->path);
-            if (count < 0) {
-                count = 0;
-                state = 2;
-            } else {
-                state = 1;
-            }
-        } else if (atomic_load_explicit(&g_thumb_gen,
-                                        memory_order_relaxed) == r->gen) {
+        if (atomic_load_explicit(&g_thumb_gen,
+                                 memory_order_relaxed) == r->gen) {
             sf = thumb_cache_load(r->path, r->mtime, r->size, r->px);
             if (!sf) {
                 sf = thumb_render(r->path, r->px);
@@ -6927,9 +7315,6 @@ static void *thumb_worker(void *unused)
             res->size = r->size;
             res->px = r->px;
             res->gen = r->gen;
-            res->kind = r->kind;
-            res->count = count;
-            res->state = state;
             res->sf = sf;
             pthread_mutex_lock(&thumb_mu);
             res->next = NULL;
@@ -6961,11 +7346,14 @@ static void thumb_start(void)
         close(thumb_wake[0]);
         close(thumb_wake[1]);
         thumb_wake[0] = thumb_wake[1] = -1;
+        return;
     }
+    size_start();
 }
 
 static void thumb_stop_worker(void)
 {
+    size_stop_workers();
     if (!thumb_started) return;
     pthread_mutex_lock(&thumb_mu);
     thumb_stop = 1;
@@ -7026,10 +7414,14 @@ static int thumb_collect(App *a)
         if (!r) break;
 
         if (r->kind == 1) {
+            if (r->gen != atomic_load_explicit(&g_size_gen,
+                                               memory_order_relaxed))
+                goto next_result;
             Entry fake;
             memset(&fake, 0, sizeof fake);
             snprintf(fake.path, sizeof fake.path, "%s", r->path);
             fake.mtime = r->mtime;
+            fake.mtime_ns = r->mtime_ns;
             fake.size = r->count;
             fake.count_state = (unsigned char)r->state;
             count_cache_store(a, &fake);
@@ -7037,19 +7429,23 @@ static int thumb_collect(App *a)
             int nsrc = a->search_active ? a->n_search : a->n_dir;
             for (int i = 0; i < a->n_ents; i++) {
                 Entry *e = &a->ents[i];
-                if (e->count_state != 3 || e->mtime != r->mtime ||
+                if ((e->count_state != 3 && e->count_state != 4) ||
+                    e->mtime != r->mtime || e->mtime_ns != r->mtime_ns ||
                     strcmp(e->path, r->path))
                     continue;
                 e->size = r->count;
                 e->count_state = (unsigned char)r->state;
                 applied = 1;
-                counts_changed = 1;
+                if (r->state != 4) counts_changed = 1;
             }
             /* Keep the snapshot in step so the next search rebuild does not
-             * throw the count away and queue the same worker job again. */
+             * throw the size away and queue the same worker job again. */
             for (int i = 0; i < nsrc; i++) {
                 Entry *e = &src[i];
-                if (e->mtime != r->mtime || strcmp(e->path, r->path)) continue;
+                if ((e->count_state != 3 && e->count_state != 4) ||
+                    e->mtime != r->mtime || e->mtime_ns != r->mtime_ns ||
+                    strcmp(e->path, r->path))
+                    continue;
                 e->size = r->count;
                 e->count_state = (unsigned char)r->state;
             }
@@ -7076,6 +7472,7 @@ static int thumb_collect(App *a)
                 break;
             }
         }
+next_result:
         if (r->sf) cairo_surface_destroy(r->sf);
         free(r);
     }
@@ -13010,6 +13407,10 @@ int main(int argc, char **argv)
             animating = 1;
         }
 
+        if (app.size_probe) {
+            app.size_probe = 0;
+            app.dirty = 1;
+        }
         if (app.dirty) {
             /* Only clear the bit after a real paint; a failed draw must not
              * silently drop the update. */
