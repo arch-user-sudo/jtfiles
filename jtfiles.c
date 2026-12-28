@@ -37,7 +37,10 @@
 #include <pango/pangocairo.h>
 #include <gio/gio.h>
 #include <gio/gdesktopappinfo.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <poppler/glib/poppler.h>
+#include <archive.h>
+#include <archive_entry.h>
 #include <udisks/udisks.h>
 
 #include <wayland-client.h>
@@ -1835,6 +1838,7 @@ enum {
     A_REFRESH, A_PASTE, A_PASTE_INTO, A_UNDO, A_SELECT_ALL, A_HIDDEN,
     A_GO_BACK, A_GO_FORWARD, A_GO_UP, A_GO_HOME, A_MENU,
     A_DRIVE_OPEN, A_DRIVE_MOUNT, A_DRIVE_UNMOUNT, A_DRIVE_EJECT,
+    A_EXTRACT_HERE, A_COMPRESS_TARGZ, A_COMPRESS_TAR, A_COMPRESS_ZIP,
     A_QUIT
 };
 #define A_APP_BASE 1000
@@ -1989,16 +1993,18 @@ typedef struct {
 
 /* One live copy/move/trash/delete operation and its themed progress window. */
 enum { XOP_COPY = 0, XOP_MOVE = 1, XOP_TRASH = 2, XOP_DELETE = 3,
-       XOP_RESTORE = 4 };
+       XOP_RESTORE = 4, XOP_EXTRACT = 5, XOP_COMPRESS = 6 };
 
 static const char *xfer_title(int op)
 {
     switch (op) {
-    case XOP_MOVE:    return "Moving files";
-    case XOP_TRASH:   return "Moving to Trash";
-    case XOP_DELETE:  return "Deleting files";
-    case XOP_RESTORE: return "Restoring files";
-    default:          return "Copying files";
+    case XOP_MOVE:     return "Moving files";
+    case XOP_TRASH:    return "Moving to Trash";
+    case XOP_DELETE:   return "Deleting files";
+    case XOP_RESTORE:  return "Restoring files";
+    case XOP_EXTRACT:  return "Extracting archive";
+    case XOP_COMPRESS: return "Compressing files";
+    default:           return "Copying files";
     }
 }
 
@@ -2019,6 +2025,7 @@ typedef struct {
     /* Only reload the view on completion if the copy actually touched it. */
     char src_dir[PATH_MAX];
     char dst_dir[PATH_MAX];
+    char result_path[PATH_MAX];
 
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
@@ -2210,6 +2217,8 @@ struct App {
     int sort_fix_valid;
     /* Shared appearance.conf toggle for all accent-border laps. */
     int border_anim_enabled;
+    /* Icon theme name from ~/.config/jt/appearance.conf (no GTK). */
+    char icon_theme[128];
     /* >0: lap running; -1: lap already played for this batch. */
     double post_sel_anim_start;
     char *hist[64];
@@ -2966,6 +2975,31 @@ static void entry_icon(Entry *e)
                    (e->mode & (S_IXUSR | S_IXGRP | S_IXOTH))
                        ? "application-x-executable" : "text-x-generic";
         snprintf(e->icon, sizeof e->icon, "%s", icon);
+
+        /* For .desktop files, prefer the icon named inside the file. */
+        size_t nlen = strlen(e->name);
+        if (nlen > 8 && !strcasecmp(e->name + nlen - 8, ".desktop")) {
+            FILE *f = fopen(e->path, "r");
+            if (f) {
+                char line[1024];
+                int in_entry = 0;
+                while (fgets(line, sizeof line, f)) {
+                    char *s = line;
+                    while (*s == ' ' || *s == '\t') s++;
+                    char *end = s + strlen(s);
+                    while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                                       end[-1] == ' ' || end[-1] == '\t'))
+                        *--end = '\0';
+                    if (*s == '[') { in_entry = !strncmp(s, "[Desktop Entry]", 15); continue; }
+                    if (!in_entry || strncmp(s, "Icon=", 5) != 0) continue;
+                    const char *v = s + 5;
+                    while (*v == ' ' || *v == '\t') v++;
+                    if (*v) snprintf(e->icon, sizeof e->icon, "%s", v);
+                    break;
+                }
+                fclose(f);
+            }
+        }
     }
 }
 
@@ -3352,7 +3386,7 @@ static int caret_field_active(const App *a)
 {
     if (a->searching) return 1;
     if (a->editing_path) return 1;
-    if (a->dialog.type == 1 || a->dialog.type == 2) return 1;
+    if (a->dialog.type == 1 || a->dialog.type == 2 || a->dialog.type == 6) return 1;
     return 0;
 }
 
@@ -3375,7 +3409,7 @@ static void caret_tick(App *a)
     }
     if (flips == 8) a->caret_next = now + CARET_HALF_S;
     a->dirty = 1;
-    if (a->dialog.type == 1 || a->dialog.type == 2) a->dlg.dirty = 1;
+    if (a->dialog.type == 1 || a->dialog.type == 2 || a->dialog.type == 6) a->dlg.dirty = 1;
 }
 
 static void caret_draw(cairo_t *cr, const char *text, int cursor,
@@ -5224,10 +5258,14 @@ static void fs_op_start(App *a, int op, char (*paths)[PATH_MAX], int n)
 
 static char g_delete_paths[64][PATH_MAX];
 static int g_delete_n;
+static char g_compress_paths[64][PATH_MAX];
+static int g_compress_n;
+static int g_compress_fmt; /* 0=targz 1=tar 2=zip */
 
 static void dialog_clear(App *a)
 {
     if (!a->dialog.type && !a->dlg.surface) return;
+    if (a->dialog.type == 6) g_compress_n = 0;
     dialog_window_close(a);
     memset(&a->dialog, 0, sizeof a->dialog);
     g_delete_n = 0;
@@ -5294,6 +5332,7 @@ static void dialog_open(App *a, int type, const char *title,
     }
     memset(&a->dialog, 0, sizeof a->dialog);
     if (type != 4) g_delete_n = 0;
+    if (type != 6) { g_compress_n = 0; g_compress_fmt = 0; }
     a->dialog.type = type;
     snprintf(a->dialog.title, sizeof a->dialog.title, "%s", title);
     snprintf(a->dialog.text, sizeof a->dialog.text, "%s", text ? text : "");
@@ -5338,15 +5377,23 @@ static void str_trim_inplace(char *s)
         s[--n] = '\0';
 }
 
+static void do_compress(App *a, char paths[][PATH_MAX], int n, int fmt, const char *name_override);
+
 static void dialog_commit(App *a)
 {
     Dialog *d = &a->dialog;
     int reload = d->type == 1 || d->type == 2;
-    if (d->type == 1) str_trim_inplace(d->text);
+    if (d->type == 1 || d->type == 6) str_trim_inplace(d->text);
     if (d->type == 4) {
         if (g_delete_n > 0)
             fs_op_start(a, XOP_DELETE, g_delete_paths, g_delete_n);
         g_delete_n = 0;
+    } else if (d->type == 6) {
+        if (g_compress_n > 0 && d->text[0]) {
+            do_compress(a, g_compress_paths, g_compress_n, g_compress_fmt, d->text);
+            reload = 1;
+        }
+        g_compress_n = 0;
     } else if (d->type == 5) {
         if (d->selected >= 0 && d->selected < d->nchoices) {
             int index = d->choices[d->selected];
@@ -5380,6 +5427,470 @@ static void dialog_commit(App *a)
     dialog_clear(a);
     if (reload) dir_load(a, a->cwd);
     a->dirty = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Archive support (tar/tar.gz/zip create+extract, rar extract)       */
+/* ------------------------------------------------------------------ */
+
+static int g_archive_progress_fd = -1;
+static long long g_arch_items = 0;
+static long long g_arch_bytes = 0;
+
+static void archive_progress_emit(const char *line)
+{
+    if (g_archive_progress_fd < 0 || !line) return;
+    size_t len = strlen(line);
+    (void)write(g_archive_progress_fd, line, len);
+}
+
+static void archive_progress_item(const char *name)
+{
+    char buf[PATH_MAX + 8];
+    snprintf(buf, sizeof buf, "N %s\n", name ? name : "");
+    archive_progress_emit(buf);
+}
+
+static void archive_progress_count(long long items, long long bytes)
+{
+    char buf[96];
+    snprintf(buf, sizeof buf, "P %lld %lld\n", items, bytes);
+    archive_progress_emit(buf);
+}
+
+static void archive_progress_done(int done, int failed)
+{
+    char buf[64];
+    snprintf(buf, sizeof buf, "D %d %d\n", done, failed);
+    archive_progress_emit(buf);
+}
+
+static int archive_is_supported_name(const char *name)
+{
+    if (!name) return 0;
+    const char *e = strrchr(name, '.');
+    if (!e || e == name) return 0;
+    char ext[16];
+    snprintf(ext, sizeof ext, "%s", e + 1);
+    for (char *p = ext; *p; p++) *p = (char)tolower((unsigned char)*p);
+    if (!strcmp(ext, "zip") || !strcmp(ext, "rar") || !strcmp(ext, "7z") ||
+        !strcmp(ext, "tar") || !strcmp(ext, "gz") || !strcmp(ext, "tgz") ||
+        !strcmp(ext, "bz2") || !strcmp(ext, "xz") || !strcmp(ext, "tbz2") ||
+        !strcmp(ext, "txz"))
+        return 1;
+    /* handle .tar.gz / .tar.bz2 / .tar.xz */
+    size_t len = strlen(name);
+    if (len > 7) {
+        const char *tail = name + len - 7;
+        if (!strcasecmp(tail, ".tar.gz") || !strcasecmp(tail, ".tar.xz")) return 1;
+    }
+    if (len > 8) {
+        const char *tail = name + len - 8;
+        if (!strcasecmp(tail, ".tar.bz2")) return 1;
+    }
+    return 0;
+}
+
+static void archive_base_name(const char *name, char *out, size_t n)
+{
+    snprintf(out, n, "%s", name ? name : "archive");
+    /* strip known compound suffixes first */
+    size_t len = strlen(out);
+    const char *comp[] = { ".tar.gz", ".tar.bz2", ".tar.xz", ".tbz2", ".tgz", ".txz", NULL };
+    for (int i = 0; comp[i]; i++) {
+        size_t sl = strlen(comp[i]);
+        if (len > sl && !strcasecmp(out + len - sl, comp[i])) {
+            out[len - sl] = '\0';
+            return;
+        }
+    }
+    char *dot = strrchr(out, '.');
+    if (dot && dot != out) {
+        const char *ext = dot + 1;
+        if (!strcasecmp(ext, "zip") || !strcasecmp(ext, "rar") || !strcasecmp(ext, "7z") ||
+            !strcasecmp(ext, "tar") || !strcasecmp(ext, "gz") || !strcasecmp(ext, "bz2") ||
+            !strcasecmp(ext, "xz"))
+            *dot = '\0';
+    }
+}
+
+static int archive_mkdirs(const char *path)
+{
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    size_t len = strlen(tmp);
+    if (!len) return -1;
+    if (tmp[len - 1] == '/') tmp[len - 1] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int archive_copy_data(struct archive *ar, struct archive *aw)
+{
+    for (;;) {
+        const void *buff;
+        size_t size;
+        la_int64_t offset;
+        int r = archive_read_data_block(ar, &buff, &size, &offset);
+        if (r == ARCHIVE_EOF) return ARCHIVE_OK;
+        if (r < ARCHIVE_OK) return r;
+        r = (int)archive_write_data_block(aw, buff, size, offset);
+        if (r < ARCHIVE_OK) return r;
+    }
+}
+
+static int archive_extract(const char *archive_path, char *out_dir, size_t out_dir_n,
+                           char *err, size_t errn)
+{
+    err[0] = '\0'; out_dir[0] = '\0';
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof parent, "%s", archive_path);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = '\0'; else snprintf(parent, sizeof parent, ".");
+
+    char base[NAME_MAX + 1];
+    archive_base_name(base_name(archive_path), base, sizeof base);
+    if (!base[0]) snprintf(base, sizeof base, "extracted");
+
+    char dest[PATH_MAX];
+    snprintf(dest, sizeof dest, "%s/%s", parent, base);
+    struct stat st;
+    if (stat(dest, &st) == 0) {
+        for (int i = 2; i < 10000; i++) {
+            snprintf(dest, sizeof dest, "%s/%s (%d)", parent, base, i);
+            if (stat(dest, &st) != 0) break;
+        }
+    }
+    if (mkdir(dest, 0755) != 0) {
+        snprintf(err, errn, "Cannot create folder: %s", strerror(errno));
+        return -1;
+    }
+
+    struct archive *a = archive_read_new();
+    struct archive *ext = archive_write_disk_new();
+    archive_read_support_format_all(a);
+    archive_read_support_filter_all(a);
+    archive_write_disk_set_options(ext,
+        ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_PERM | ARCHIVE_EXTRACT_ACL |
+        ARCHIVE_EXTRACT_FFLAGS);
+    archive_write_disk_set_standard_lookup(ext);
+
+    int r = archive_read_open_filename(a, archive_path, 10240);
+    if (r != ARCHIVE_OK) {
+        snprintf(err, errn, "%s", archive_error_string(a));
+        archive_read_free(a);
+        archive_write_free(ext);
+        return -1;
+    }
+
+    struct archive_entry *entry;
+    int ok = 0;
+    long long items = 0, bytes = 0;
+    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        const char *cur = archive_entry_pathname(entry);
+        if (!cur || !*cur) { archive_read_data_skip(a); continue; }
+        /* sanitize: skip absolute paths and .. components */
+        if (cur[0] == '/') { archive_read_data_skip(a); continue; }
+        {
+            const char *p = cur;
+            int bad = 0;
+            while (*p) {
+                if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) { bad = 1; break; }
+                while (*p && *p != '/') p++;
+                while (*p == '/') p++;
+            }
+            if (bad) { archive_read_data_skip(a); continue; }
+        }
+        char full[PATH_MAX];
+        snprintf(full, sizeof full, "%s/%s", dest, cur);
+        archive_entry_set_pathname(entry, full);
+
+        archive_progress_item(cur);
+
+        /* ensure parent dir exists */
+        char fullcopy[PATH_MAX];
+        snprintf(fullcopy, sizeof fullcopy, "%s", full);
+        char *sl = strrchr(fullcopy, '/');
+        if (sl) { *sl = '\0'; archive_mkdirs(fullcopy); }
+
+        r = archive_write_header(ext, entry);
+        if (r < ARCHIVE_OK) {
+            /* non-fatal warning, keep going */
+        } else if (archive_entry_size(entry) > 0) {
+            r = archive_copy_data(a, ext);
+            if (r < ARCHIVE_OK) {
+                snprintf(err, errn, "%s", archive_error_string(a));
+                ok = -1;
+                break;
+            }
+            bytes += (long long)archive_entry_size(entry);
+        }
+        r = archive_write_finish_entry(ext);
+        if (r < ARCHIVE_OK) {
+            snprintf(err, errn, "%s", archive_error_string(ext));
+            ok = -1;
+            break;
+        }
+        items++;
+        g_arch_items = items;
+        g_arch_bytes = bytes;
+        archive_progress_count(items, bytes);
+    }
+    if (ok == 0 && r != ARCHIVE_EOF) {
+        snprintf(err, errn, "%s", archive_error_string(a));
+        ok = -1;
+    }
+
+    archive_read_close(a);
+    archive_read_free(a);
+    archive_write_close(ext);
+    archive_write_free(ext);
+
+    if (ok == 0) {
+        snprintf(out_dir, out_dir_n, "%s", dest);
+        if (g_archive_progress_fd >= 0) {
+            char rbuf[PATH_MAX + 8];
+            snprintf(rbuf, sizeof rbuf, "R %s\n", dest);
+            archive_progress_emit(rbuf);
+        }
+    }
+    return ok;
+}
+
+static int archive_add_file(struct archive *a, const char *disk_path,
+                            const char *entry_name, char *err, size_t errn)
+{
+    struct stat st;
+    if (lstat(disk_path, &st) != 0) {
+        snprintf(err, errn, "Cannot stat %s: %s", disk_path, strerror(errno));
+        return -1;
+    }
+
+    struct archive_entry *entry = archive_entry_new();
+    archive_entry_set_pathname(entry, entry_name);
+    archive_entry_copy_stat(entry, &st);
+
+    if (S_ISLNK(st.st_mode)) {
+        char target[PATH_MAX];
+        ssize_t n = readlink(disk_path, target, sizeof target - 1);
+        if (n >= 0) { target[n] = '\0'; archive_entry_set_symlink(entry, target); }
+    }
+
+    archive_progress_item(entry_name);
+
+    if (archive_write_header(a, entry) < ARCHIVE_OK) {
+        snprintf(err, errn, "%s", archive_error_string(a));
+        archive_entry_free(entry);
+        return -1;
+    }
+
+    if (S_ISREG(st.st_mode)) {
+        int fd = open(disk_path, O_RDONLY);
+        if (fd >= 0) {
+            char buf[65536];
+            ssize_t nread;
+            while ((nread = read(fd, buf, sizeof buf)) > 0) {
+                if (archive_write_data(a, buf, (size_t)nread) < 0) {
+                    snprintf(err, errn, "%s", archive_error_string(a));
+                    close(fd);
+                    archive_entry_free(entry);
+                    return -1;
+                }
+                g_arch_bytes += nread;
+                archive_progress_count(g_arch_items, g_arch_bytes);
+            }
+            close(fd);
+        }
+    }
+
+    g_arch_items++;
+    archive_progress_count(g_arch_items, g_arch_bytes);
+
+    archive_entry_free(entry);
+    return archive_write_finish_entry(a) < ARCHIVE_OK ? -1 : 0;
+}
+
+static int archive_add_path_recursive(struct archive *a, const char *disk_path,
+                                      const char *entry_name, char *err, size_t errn)
+{
+    struct stat st;
+    if (lstat(disk_path, &st) != 0) {
+        snprintf(err, errn, "Cannot stat %s: %s", disk_path, strerror(errno));
+        return -1;
+    }
+    if (archive_add_file(a, disk_path, entry_name, err, errn) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return 0;
+
+    DIR *d = opendir(disk_path);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char child_disk[PATH_MAX], child_entry[PATH_MAX];
+        path_join(child_disk, sizeof child_disk, disk_path, de->d_name);
+        snprintf(child_entry, sizeof child_entry, "%s/%s", entry_name, de->d_name);
+        if (archive_add_path_recursive(a, child_disk, child_entry, err, errn) != 0) {
+            closedir(d);
+            return -1;
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+/* fmt: 0 = tar.gz, 1 = tar, 2 = zip */
+static int archive_create(const char *out_path, char inputs[][PATH_MAX], int n_inputs,
+                          int fmt, char *err, size_t errn)
+{
+    err[0] = '\0';
+    g_arch_items = 0;
+    g_arch_bytes = 0;
+    struct archive *a = archive_write_new();
+    if (fmt == 2) {
+        archive_write_set_format_zip(a);
+    } else {
+        archive_write_set_format_pax_restricted(a);
+        if (fmt == 0) archive_write_add_filter_gzip(a);
+    }
+    if (archive_write_open_filename(a, out_path) != ARCHIVE_OK) {
+        snprintf(err, errn, "%s", archive_error_string(a));
+        archive_write_free(a);
+        return -1;
+    }
+    for (int i = 0; i < n_inputs; i++) {
+        const char *base = base_name(inputs[i]);
+        if (archive_add_path_recursive(a, inputs[i], base, err, errn) != 0) {
+            archive_write_close(a);
+            archive_write_free(a);
+            unlink(out_path);
+            return -1;
+        }
+    }
+    archive_write_close(a);
+    archive_write_free(a);
+    return 0;
+}
+
+static int archive_op_start(App *a, int op, const char *archive_path,
+                            char inputs[][PATH_MAX], int n_inputs,
+                            int fmt, const char *out_path)
+{
+    if (a->xfer.active) {
+        status_set(a, "Another operation is already running");
+        return -1;
+    }
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) < 0) {
+        status_set(a, "pipe failed: %s", strerror(errno));
+        return -1;
+    }
+    int flags = fcntl(pfd[0], F_GETFL, 0);
+    if (flags >= 0) fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]); close(pfd[1]);
+        status_set(a, "fork failed: %s", strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        g_archive_progress_fd = pfd[1];
+        char err[512] = {0};
+        int rc = 0;
+        if (op == XOP_EXTRACT) {
+            char out[PATH_MAX] = {0};
+            g_arch_items = 0; g_arch_bytes = 0;
+            rc = archive_extract(archive_path, out, sizeof out, err, sizeof err);
+            if (rc == 0) archive_progress_done((int)g_arch_items > 0 ? (int)g_arch_items : 1, 0);
+            else archive_progress_done((int)g_arch_items, 1);
+        } else {
+            rc = archive_create(out_path, inputs, n_inputs, fmt, err, sizeof err);
+            if (rc == 0) {
+                if (out_path && *out_path) {
+                    char rbuf[PATH_MAX + 8];
+                    snprintf(rbuf, sizeof rbuf, "R %s\n", out_path);
+                    archive_progress_emit(rbuf);
+                }
+                archive_progress_done((int)g_arch_items > 0 ? (int)g_arch_items : n_inputs, 0);
+            } else archive_progress_done((int)g_arch_items, 1);
+        }
+        close(pfd[1]);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    close(pfd[1]);
+
+    Transfer *x = &a->xfer;
+    memset(x, 0, sizeof *x);
+    x->pid = pid;
+    x->fd = pfd[0];
+    x->app = a;
+    x->active = 1;
+    x->op = op;
+    x->internal = 1;
+    snprintf(x->dst_dir, sizeof x->dst_dir, "%s", a->cwd);
+    if (op == XOP_EXTRACT && archive_path)
+        snprintf(x->src_dir, sizeof x->src_dir, "%s", archive_path);
+    x->w = 520;
+    x->h = 220;
+    snprintf(x->current, sizeof x->current, "Scanning...");
+    xfer_window_schedule(a);
+    status_set(a, "%s...", op == XOP_EXTRACT ? "Extracting" : "Compressing");
+    a->dirty = 1;
+    return 0;
+}
+
+static void do_extract(App *a, const char *path)
+{
+    archive_op_start(a, XOP_EXTRACT, path, NULL, 0, 0, NULL);
+}
+
+static void do_compress(App *a, char paths[][PATH_MAX], int n, int fmt, const char *name_override)
+{
+    if (n <= 0) return;
+    const char *ext = (fmt == 2) ? ".zip" : (fmt == 1) ? ".tar" : ".tar.gz";
+    char name[NAME_MAX + 64];
+    if (name_override && name_override[0]) {
+        snprintf(name, sizeof name, "%s", name_override);
+        size_t ln = strlen(name);
+        size_t le = strlen(ext);
+        if (!(fmt == 0 && ln > 7 && !strcasecmp(name + ln - 7, ".tar.gz")) &&
+            !(fmt == 1 && ln > 4 && !strcasecmp(name + ln - 4, ".tar")) &&
+            !(fmt == 2 && ln > 4 && !strcasecmp(name + ln - 4, ".zip")))
+            if (ln < le || strcasecmp(name + ln - le, ext) != 0)
+                strncat(name, ext, sizeof name - strlen(name) - 1);
+    } else {
+        snprintf(name, sizeof name, "%s%s", base_name(paths[0]), ext);
+    }
+
+    char out[PATH_MAX];
+    path_join(out, sizeof out, a->cwd, name);
+    struct stat st;
+    if (stat(out, &st) == 0) {
+        char stem[NAME_MAX + 64];
+        snprintf(stem, sizeof stem, "%s", name);
+        if (fmt == 0 && strlen(stem) > 7) {
+            char *p = stem + strlen(stem) - 7;
+            if (!strcasecmp(p, ".tar.gz")) *p = '\0';
+        } else {
+            char *dot = strrchr(stem, '.');
+            if (dot) *dot = '\0';
+        }
+        for (int i = 2; i < 10000; i++) {
+            char candidate[NAME_MAX + 64];
+            snprintf(candidate, sizeof candidate, "%s (%d)%s", stem, i, ext);
+            path_join(out, sizeof out, a->cwd, candidate);
+            if (stat(out, &st) != 0) { snprintf(name, sizeof name, "%s", candidate); break; }
+        }
+    }
+    archive_op_start(a, XOP_COMPRESS, NULL, paths, n, fmt, out);
 }
 
 static void do_new_item(App *a, int kind)
@@ -5792,6 +6303,7 @@ static void open_default_or_choose(App *a, const char *path)
 #define SUB_GROUP  (-3)
 #define SUB_NEW    (-4)
 #define SUB_OPENWITH (-5)
+#define SUB_COMPRESS (-6)
 
 static MenuItem *mitem(Menu *m, int kind, int id, const char *label,
                        const char *shortcut, int enabled)
@@ -6114,6 +6626,13 @@ static void menu_build_sub(App *a, Menu *parent, int idx, uint32_t serial)
         mitem(&tmp, 0, A_NEW_SHORTCUT, "Shortcut", "", 1);
         mitem(&tmp, 0, A_NEW_TEXT, "Text Document", "", 1);
         mitem(&tmp, 0, A_NEW_ZIP, "Compressed (zipped) Folder", "", 0);
+        n = tmp.n;
+        memcpy(items, tmp.items, (size_t)n * sizeof items[0]);
+    } else if (id == SUB_COMPRESS) {
+        Menu tmp; memset(&tmp, 0, sizeof tmp);
+        mitem(&tmp, 0, A_COMPRESS_TARGZ, "TAR.GZ archive (.tar.gz)", "", 1);
+        mitem(&tmp, 0, A_COMPRESS_ZIP, "ZIP archive (.zip)", "", 1);
+        mitem(&tmp, 0, A_COMPRESS_TAR, "TAR archive (.tar)", "", 1);
         n = tmp.n;
         memcpy(items, tmp.items, (size_t)n * sizeof items[0]);
     } else if (id == SUB_OPENWITH) {
@@ -6443,6 +6962,42 @@ static void action_activate(App *a, int id)
     case A_DRIVE_MOUNT: if (d) drive_job(a, d, 0); break;
     case A_DRIVE_UNMOUNT: if (d) drive_job(a, d, 1); break;
     case A_DRIVE_EJECT: if (d) drive_job(a, d, 2); break;
+    case A_EXTRACT_HERE:
+        if (e) do_extract(a, e->path);
+        break;
+    case A_COMPRESS_TARGZ:
+    case A_COMPRESS_TAR:
+    case A_COMPRESS_ZIP: {
+        int fmt = (id == A_COMPRESS_ZIP) ? 2 : (id == A_COMPRESS_TAR) ? 1 : 0;
+        int idx[64];
+        int n = selected_indices(a, idx, 64);
+        /* if right-clicked item isn't in selection, act on it alone */
+        int ctx_in_sel = 0;
+        if (e) {
+            for (int i = 0; i < n; i++) if (idx[i] == a->ctx_index) { ctx_in_sel = 1; break; }
+        }
+        char paths[64][PATH_MAX];
+        int pn = 0;
+        if (n > 1 && ctx_in_sel) {
+            for (int i = 0; i < n && pn < 64; i++)
+                snprintf(paths[pn++], PATH_MAX, "%s", a->ents[idx[i]].path);
+        } else if (e) {
+            snprintf(paths[pn++], PATH_MAX, "%s", e->path);
+        }
+        if (pn <= 0) break;
+        if (pn == 1) {
+            do_compress(a, paths, pn, fmt, NULL);
+        } else {
+            /* prompt for name */
+            g_compress_n = pn;
+            g_compress_fmt = fmt;
+            for (int i = 0; i < pn; i++)
+                snprintf(g_compress_paths[i], PATH_MAX, "%s", paths[i]);
+            const char *def = "Archive";
+            dialog_open(a, 6, "Create archive", def, NULL);
+        }
+        break;
+    }
     case A_QUIT: a->quit = 1; break;
     default: break;
     }
@@ -6472,6 +7027,10 @@ static void menu_open_root(App *a, uint32_t serial, int x, int y)
             mitem(m, 0, A_PASTE_INTO, "Paste", "", clipboard_has(a));
         mitem(m, 0, A_COPY_PATH, "Copy as path", "", 1);
         mitem(m, 0, A_SHORTCUT, "Create shortcut", "", 1);
+        msep(m);
+        if (archive_is_supported_name(e->name))
+            mitem(m, 0, A_EXTRACT_HERE, "Extract here", "", 1);
+        mitem(m, 2, SUB_COMPRESS, "Compress to", "", 1);
         msep(m);
         int in_trash = path_is_trash(a->cwd);
         mitem(m, 0, in_trash ? A_RESTORE : A_DELETE,
@@ -6516,6 +7075,138 @@ static void menu_open_root(App *a, uint32_t serial, int x, int y)
 /*  Drawing                                                            */
 /* ------------------------------------------------------------------ */
 
+static cairo_surface_t *cairo_surface_from_pixbuf(const GdkPixbuf *pb)
+{
+    if (!pb) return NULL;
+    int w = gdk_pixbuf_get_width(pb);
+    int h = gdk_pixbuf_get_height(pb);
+    int stride = gdk_pixbuf_get_rowstride(pb);
+    int nchan = gdk_pixbuf_get_n_channels(pb);
+    int bps = gdk_pixbuf_get_bits_per_sample(pb);
+    if (w <= 0 || h <= 0 || bps != 8 || (nchan != 3 && nchan != 4))
+        return NULL;
+
+    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) return NULL;
+    unsigned char *dst = cairo_image_surface_get_data(sf);
+    int dst_stride = cairo_image_surface_get_stride(sf);
+    const unsigned char *src = gdk_pixbuf_get_pixels(pb);
+    for (int y = 0; y < h; y++) {
+        const unsigned char *srow = src + y * stride;
+        uint32_t *drow = (uint32_t *)(dst + y * dst_stride);
+        for (int x = 0; x < w; x++) {
+            unsigned char r = srow[x * nchan + 0];
+            unsigned char g = srow[x * nchan + 1];
+            unsigned char b = srow[x * nchan + 2];
+            unsigned char a = (nchan == 4) ? srow[x * nchan + 3] : 255;
+            if (a < 255) {
+                r = (unsigned char)((r * a + 127) / 255);
+                g = (unsigned char)((g * a + 127) / 255);
+                b = (unsigned char)((b * a + 127) / 255);
+            }
+            drow[x] = ((uint32_t)a << 24) | ((uint32_t)r << 16) |
+                      ((uint32_t)g << 8) | (uint32_t)b;
+        }
+    }
+    cairo_surface_mark_dirty(sf);
+    return sf;
+}
+
+static cairo_surface_t *load_icon_file(const char *path, int px)
+{
+    if (!path || !*path) return NULL;
+    GError *err = NULL;
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, px, px, TRUE, &err);
+    if (!pb) { if (err) g_error_free(err); return NULL; }
+    cairo_surface_t *sf = cairo_surface_from_pixbuf(pb);
+    g_object_unref(pb);
+    return sf;
+}
+
+static cairo_surface_t *load_themed_icon_surface(const char *icon, int px,
+                                                 const char *theme)
+{
+    if (!icon || !*icon) return NULL;
+    char namebuf[PATH_MAX];
+    const char *name = icon;
+    if (icon[0] == '~') {
+        const char *home = getenv("HOME");
+        if (home) { snprintf(namebuf, sizeof namebuf, "%s%s", home, icon + 1); name = namebuf; }
+    }
+    if (name[0] == '/') {
+        cairo_surface_t *sf = load_icon_file(name, px);
+        if (sf) return sf;
+        char p2[PATH_MAX];
+        snprintf(p2, sizeof p2, "%s.png", name);
+        return load_icon_file(p2, px);
+    }
+
+    char base[256];
+    snprintf(base, sizeof base, "%s", name);
+    size_t bl = strlen(base);
+    if (bl > 4 && (!strcasecmp(base + bl - 4, ".png") || !strcasecmp(base + bl - 4, ".svg") ||
+                   !strcasecmp(base + bl - 4, ".xpm")))
+        base[bl - 4] = '\0';
+
+    const char *home = getenv("HOME");
+    const char *themes[8];
+    int nt = 0;
+    if (theme && *theme) themes[nt++] = theme;
+    if (!theme || strcasecmp(theme, "hicolor") != 0) themes[nt++] = "hicolor";
+    themes[nt++] = "Adwaita";
+    themes[nt++] = "breeze";
+    themes[nt] = NULL;
+    const char *sizes[] = { "scalable", "256x256", "128x128", "64x64", "48x48", "32x32", NULL };
+    const char *exts[] = { ".png", ".svg", ".xpm", NULL };
+    const char *cats[] = { "apps", "applications", "mimetypes", "places", "devices", NULL };
+
+    const char *pixdirs[] = { "/usr/share/pixmaps", "/usr/local/share/pixmaps", NULL };
+    for (int d = 0; pixdirs[d]; d++) {
+        for (int e = 0; exts[e]; e++) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s%s", pixdirs[d], base, exts[e]);
+            if (access(p, R_OK) == 0) {
+                cairo_surface_t *sf = load_icon_file(p, px);
+                if (sf) return sf;
+            }
+        }
+    }
+
+    for (int t = 0; themes[t]; t++) {
+        for (int s = 0; sizes[s]; s++) {
+            for (int c = 0; cats[c]; c++) {
+                char roots[4][PATH_MAX];
+                int nr = 0;
+                snprintf(roots[nr++], sizeof roots[0], "/usr/share/icons/%s/%s/%s", themes[t], sizes[s], cats[c]);
+                snprintf(roots[nr++], sizeof roots[0], "/usr/local/share/icons/%s/%s/%s", themes[t], sizes[s], cats[c]);
+                if (home) {
+                    snprintf(roots[nr++], sizeof roots[0], "%s/.local/share/icons/%s/%s/%s", home, themes[t], sizes[s], cats[c]);
+                    snprintf(roots[nr++], sizeof roots[0], "%s/.icons/%s/%s/%s", home, themes[t], sizes[s], cats[c]);
+                }
+                for (int r = 0; r < nr; r++) {
+                    for (int e = 0; exts[e]; e++) {
+                        char p[PATH_MAX];
+                        snprintf(p, sizeof p, "%s/%s%s", roots[r], base, exts[e]);
+                        if (access(p, R_OK) == 0) {
+                            cairo_surface_t *sf = load_icon_file(p, px);
+                            if (sf) return sf;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (home) {
+        char p[PATH_MAX];
+        for (int e = 0; exts[e]; e++) {
+            snprintf(p, sizeof p, "%s/.local/share/pixmaps/%s%s", home, base, exts[e]);
+            if (access(p, R_OK) == 0) { cairo_surface_t *sf = load_icon_file(p, px); if (sf) return sf; }
+        }
+    }
+    return NULL;
+}
+
 static cairo_surface_t *icon_get(App *a, const char *name, double logical,
                                  int big)
 {
@@ -6528,7 +7219,20 @@ static cairo_surface_t *icon_get(App *a, const char *name, double logical,
             a->icons[i].used = ++a->icon_clock;
             return a->icons[i].sf;
         }
-    cairo_surface_t *sf = big ? icon_load_big(name, px) : icon_load(name, px);
+    cairo_surface_t *sf = NULL;
+    /* Keep jtfiles' own folder/drive/trash/nav glyphs; use themed icons for
+     * regular file types when available. */
+    if (name && strncmp(name, "folder", 6) != 0 &&
+        strcmp(name, "user-trash") != 0 && strcmp(name, "user-home") != 0 &&
+        strcmp(name, "user-desktop") != 0 && strcmp(name, "folder-download") != 0 &&
+        strcmp(name, "drive-harddisk") != 0 && strcmp(name, "media-optical") != 0 &&
+        strcmp(name, "go-previous") != 0 && strcmp(name, "go-next") != 0 &&
+        strcmp(name, "go-up") != 0 && strcmp(name, "view-refresh") != 0 &&
+        strcmp(name, "system-search") != 0 && strcmp(name, "open-menu") != 0 &&
+        strcmp(name, "view-list") != 0 && strcmp(name, "view-grid") != 0)
+        sf = load_themed_icon_surface(name, px, a->icon_theme);
+    if (!sf)
+        sf = big ? icon_load_big(name, px) : icon_load(name, px);
     int slot;
     if (a->n_icons < ICON_CACHE_MAX) {
         slot = a->n_icons++;
@@ -8803,7 +9507,9 @@ static void draw_dialog_content(App *a, cairo_t *cr, double x, double y)
         text_draw(cr, msg, 12, 400, C_DIM, 0.92,
                   x + 22.0, y + 76.0, ALIGN_LEFT, 0.0);
     } else {
-        text_draw(cr, d->type == 2 ? "Name:" : "New name:", 11, 400,
+        const char *label = d->type == 2 ? "Name:" :
+                            d->type == 6 ? "Archive name:" : "New name:";
+        text_draw(cr, label, 11, 400,
                   C_DIM, 0.9, x + 22.0, y + 68.0, ALIGN_LEFT, 0.0);
         rounded_rect(cr, x + 22.0, y + 84.0, w - 44.0, 34.0, 7.0);
         rgba(cr, 0x070708, 1.0);
@@ -10947,6 +11653,9 @@ static void xfer_parse_line(App *a, char *line)
             x->done_items = done;
             x->failed = failed;
         }
+    } else if (!strncmp(line, "R ", 2)) {
+        snprintf(x->result_path, sizeof x->result_path, "%s", line + 2);
+        changed = 0;
     } else {
         return;
     }
@@ -11000,6 +11709,8 @@ static void xfer_finish(App *a, int code)
     int refresh = ((cut || removes) && x->src_dir[0] &&
                    !strcmp(a->cwd, x->src_dir)) ||
                   (x->dst_dir[0] && !strcmp(a->cwd, x->dst_dir));
+    char result_path[PATH_MAX];
+    snprintf(result_path, sizeof result_path, "%s", x->result_path);
 
     if (x->fd >= 0) { close(x->fd); x->fd = -1; }
     if (x->pid > 0) {
@@ -11014,7 +11725,9 @@ static void xfer_finish(App *a, int code)
     const char *verb = op == XOP_MOVE ? "Moved" :
                        (op == XOP_TRASH ? "Trashed" :
                         (op == XOP_RESTORE ? "Restored" :
-                         (op == XOP_DELETE ? "Deleted" : "Copied")));
+                         (op == XOP_DELETE ? "Deleted" :
+                          (op == XOP_EXTRACT ? "Extracted" :
+                           (op == XOP_COMPRESS ? "Compressed" : "Copied")))));
     if (failed)
         status_set(a, "%s %d item%s, %d failed", verb, done,
                    done == 1 ? "" : "s", failed);
@@ -11024,6 +11737,10 @@ static void xfer_finish(App *a, int code)
     else if (op == XOP_DELETE)
         status_set(a, "Permanently deleted %d item%s", done,
                    done == 1 ? "" : "s");
+    else if (op == XOP_EXTRACT)
+        status_set(a, "Extracted %d item%s", done, done == 1 ? "" : "s");
+    else if (op == XOP_COMPRESS)
+        status_set(a, "Compressed %d item%s", done, done == 1 ? "" : "s");
     else
         status_set(a, "%s %d item%s", verb, done, done == 1 ? "" : "s");
     if (cut && !removes && !internal) {
@@ -11042,7 +11759,14 @@ static void xfer_finish(App *a, int code)
             wl_display_flush(a->display);
         }
     }
-    if (refresh) dir_load(a, a->cwd);
+    if (refresh) {
+        if ((op == XOP_EXTRACT || op == XOP_COMPRESS) && code == 0 && !failed && result_path[0]) {
+            char rpaths[1][PATH_MAX];
+            snprintf(rpaths[0], sizeof rpaths[0], "%s", result_path);
+            post_xfer_arm(a, a->cwd, rpaths, 1);
+        }
+        dir_load(a, a->cwd);
+    }
     a->dirty = 1;
 }
 
@@ -12545,44 +13269,63 @@ static int appearance_config_bool(const char *value)
  * jtlabwc_border_anim_enabled key.  Off when unset. */
 static void appearance_config_load(App *a)
 {
+    char old_theme[sizeof a->icon_theme];
+    snprintf(old_theme, sizeof old_theme, "%s", a->icon_theme);
+
     a->border_anim_enabled = 0;
+    snprintf(a->icon_theme, sizeof a->icon_theme, "hicolor");
+
     const char *home = getenv("HOME");
-    if (!home || !*home) return;
-    char path[512];
-    snprintf(path, sizeof path, "%s/.config/jt/%s", home, APPEARANCE_CONFIG);
-    FILE *file = fopen(path, "r");
-    if (!file) return;
-    char line[256];
-    while (fgets(line, sizeof line, file)) {
-        char *text = line;
-        while (*text == ' ' || *text == '\t') text++;
-        char *end = text + strlen(text);
-        while (end > text && (end[-1] == '\n' || end[-1] == '\r' ||
-                              end[-1] == ' ' || end[-1] == '\t')) {
-            *--end = '\0';
-        }
-        if (!*text || *text == '#') continue;
-        char *key = "";
-        char *value = text;
-        char *equals = strchr(text, '=');
-        if (equals) {
-            *equals = '\0';
-            key = text;
-            value = equals + 1;
-            char *key_end = key + strlen(key);
-            while (key_end > key && (key_end[-1] == ' ' ||
-                                     key_end[-1] == '\t')) {
-                *--key_end = '\0';
+    if (home && *home) {
+        char path[512];
+        snprintf(path, sizeof path, "%s/.config/jt/%s", home, APPEARANCE_CONFIG);
+        FILE *file = fopen(path, "r");
+        if (file) {
+            char line[256];
+            while (fgets(line, sizeof line, file)) {
+                char *text = line;
+                while (*text == ' ' || *text == '\t') text++;
+                char *end = text + strlen(text);
+                while (end > text && (end[-1] == '\n' || end[-1] == '\r' ||
+                                      end[-1] == ' ' || end[-1] == '\t')) {
+                    *--end = '\0';
+                }
+                if (!*text || *text == '#') continue;
+                char *key = "";
+                char *value = text;
+                char *equals = strchr(text, '=');
+                if (equals) {
+                    *equals = '\0';
+                    key = text;
+                    value = equals + 1;
+                    char *key_end = key + strlen(key);
+                    while (key_end > key && (key_end[-1] == ' ' ||
+                                             key_end[-1] == '\t')) {
+                        *--key_end = '\0';
+                    }
+                    while (*value == ' ' || *value == '\t') value++;
+                }
+                if (!*value) continue;
+                if (!*key || !strcmp(key, "accent_border_animation") ||
+                    !strcmp(key, "jtlabwc_border_anim_enabled")) {
+                    a->border_anim_enabled = appearance_config_bool(value);
+                } else if (!strcasecmp(key, "icon_theme")) {
+                    snprintf(a->icon_theme, sizeof a->icon_theme, "%s", value);
+                }
             }
-            while (*value == ' ' || *value == '\t') value++;
-        }
-        if (!*value) continue;
-        if (!*key || !strcmp(key, "accent_border_animation") ||
-            !strcmp(key, "jtlabwc_border_anim_enabled")) {
-            a->border_anim_enabled = appearance_config_bool(value);
+            fclose(file);
         }
     }
-    fclose(file);
+
+    if (strcmp(old_theme, a->icon_theme) != 0) {
+        for (int i = 0; i < a->n_icons; i++) {
+            if (a->icons[i].sf) { cairo_surface_destroy(a->icons[i].sf); a->icons[i].sf = NULL; }
+            a->icons[i].name[0] = 0;
+        }
+        a->n_icons = 0;
+        a->dirty = 1;
+    }
+
     if (!a->border_anim_enabled) {
         a->post_sel_anim_start = -1;
         appearance_menu_stop_lap(a->menu);
