@@ -5549,7 +5549,12 @@ static int archive_copy_data(struct archive *ar, struct archive *aw)
 static int archive_extract(const char *archive_path, char *out_dir, size_t out_dir_n,
                            char *err, size_t errn)
 {
-    err[0] = '\0'; out_dir[0] = '\0';
+    err[0] = '\0';
+    out_dir[0] = '\0';
+    if (!archive_path) {
+        snprintf(err, errn, "Missing archive path");
+        return -1;
+    }
     char parent[PATH_MAX];
     snprintf(parent, sizeof parent, "%s", archive_path);
     char *slash = strrchr(parent, '/');
